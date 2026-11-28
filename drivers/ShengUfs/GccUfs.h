@@ -28,10 +28,8 @@
 #define UFS_PHY_BASE                  0x01d87000ULL
 #define UFS_PHY_SIZE                  0x0e00ULL
 
-// ufs_phy_gdsc lives in the "gcc_ufs_phy" register block at 0x177004 on kona, i.e. NOT inside the
-// 0x77000 page that holds the branch registers (on SM8550 it was 0x77004 and did fit). The driver
-// maps this page separately, so the offsets are split out explicitly.
-#define GCC_UFS_PHY_GDSCR_WINDOW      0x177000ULL
+// elish DT gives 0x177004 as a physical address, i.e. GCC base + 0x77004.
+#define GCC_UFS_PHY_GDSCR_WINDOW      0x77000ULL
 #define GCC_UFS_PHY_GDSCR_OFFSET      0x004U
 #define GCC_UFS_PHY_GDSCR             (GCC_UFS_PHY_GDSCR_WINDOW + GCC_UFS_PHY_GDSCR_OFFSET)
 
