@@ -40,7 +40,9 @@ CONFIG_XNU_ARMVIRT_PLATFORM=n
 
 # —— 阶段 2 新增 ——
 CONFIG_XNU_NATIVE_UFS=y
-CONFIG_XNU_SMMU4K_PROBE=y
+# SMMU 由 NativeUfs 自己接管（SmmuTakeover.h），不用 ArmSmmu4K 探测套件：
+# 打开它要求 build/smmu4k-probe/libArmSmmu4KProbe.a，而该归档没有构建器。
+# CONFIG_XNU_SMMU4K_PROBE=y
 
 # 仍未打开（阶段 3/4 再开）：NATIVE_LEGACY_DISPLAY / 触摸、OWNER_* / VERIFIED_ROOT_PROBE /
 # NATIVE_RAM_BLOCK / SOURCE_MOCKFS / BOOT_PROGRESS / NATIVE_ADRENO。
