@@ -993,8 +993,10 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 #include "RootLayout.h"
+#if !NATIVE_UFS_STAGE_READONLY
 #include "RootWindowRead.h"
 #include "RootPublication.h"
+#endif
 
 }
 
@@ -1204,6 +1206,7 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
 }
 
+#if !NATIVE_UFS_STAGE_READONLY
 // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
 // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
 // the virtio path.
@@ -1252,6 +1255,7 @@ public:
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
 };
 OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
+#endif
 
 extern "C" {
 volatile uint32_t native_ufs_blocks_published = 0;
@@ -1260,7 +1264,9 @@ volatile uint64_t native_ufs_block_failures = 0;
 }
 
 static char gRootDiagnosticText[2500];
+#if !NATIVE_UFS_STAGE_READONLY
 static char gRootMediaText[1000];
+#endif
 // Passive diagnostic reader: cached software values only. It must remain safe
 // when called from an IRQ while the transport is busy: no locks, allocations,
 // MMIO reads, queue resets, or changes to the command/trust state. Fields can
@@ -1283,10 +1289,13 @@ static void rootDiagnosticFailure (const char *reason)
   gRootDiagnostic.reads = native_ufs_block_reads;
   gRootDiagnostic.failures = native_ufs_block_failures;
   formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
+#if !NATIVE_UFS_STAGE_READONLY
   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
+#endif
   panic ("%s", gRootDiagnosticText);
 }
 
+#if !NATIVE_UFS_STAGE_READONLY
 bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size)
 {
   if (!name || !ufsWindowGeometry (absoluteOffset, size)) {
@@ -1661,6 +1670,7 @@ static void publishThread (void *, wait_result_t)
   }
   gPendingProvider->release ();  // Balanced with successful thread dispatch.
 }
+#endif
 
 // Memory snapshot (native-ufs-probe=13): root mode as usual, then, after a delay, the kernel's own
 // page counters on the panic screen. Observation only.
@@ -1860,14 +1870,11 @@ bool NativeUfs::start (IOService *provider)
 // Boot the root image's windows as block devices. Soft-fails (logs, publishes nothing).
 bool NativeUfs::startRoot (IOService *provider)
 {
-  const char *why = "";
-#if defined(NATIVE_UFS_STAGE_READONLY) && NATIVE_UFS_STAGE_READONLY
-  // enuma, first UFS stage: only the register dump (native-ufs-probe=2) runs. Publishing root
-  // windows needs the real IOStorageFamily bindings (see NativeUfsStorageStubs.cpp), so the block
-  // personality stays unreachable and the linker stubs are never executed.
+#if NATIVE_UFS_STAGE_READONLY
   IOLog ("NativeUfs: read-only stage - root publication disabled\n");
   return false;
-#endif
+#else
+  const char *why = "";
   native_ufs_root_step = 1;
   if (!hostBringUp (&why)) {
     rootDiagnosticFailure (why);
@@ -1973,6 +1980,7 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   return true;
+#endif
 }
 
 void NativeUfs::stop (IOService *provider)
@@ -1981,11 +1989,3 @@ void NativeUfs::stop (IOService *provider)
   fMap.reset ();
   IOService::stop (provider);
 }
-
-// enuma, read-only stage: define the IOStorageFamily bindings in this same translation unit. Keeping
-// them next to the references means no archive or link-order rule can drop them (the linker still
-// reported all eleven undefined when they lived in a separate object). Removed together with
-// NativeUfsStorageStubs.cpp once the real original bindings land.
-#if defined(NATIVE_UFS_STAGE_READONLY) && NATIVE_UFS_STAGE_READONLY
-#include "NativeUfsStorageStubs.cpp"
-#endif

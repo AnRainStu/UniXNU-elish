@@ -78,8 +78,7 @@ if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
     if args.verified_root_bundle:
         command += ['-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
 if component == 'NativeUfs':
-    # Stage 1: read-only register probe. The root publication path is compiled out, so the
-    # IOStorageFamily link stubs are never executed; they exist only so the archive links.
+    # Compile the probe without the root publisher until IOStorageFamily bindings exist.
     virtio = ROOT / 'drivers/VirtioMmioBlock'
     if not virtio.is_dir():
         virtio = ROOT / 'drivers/NativeVirtioBlock'
