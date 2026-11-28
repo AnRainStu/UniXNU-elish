@@ -7,3 +7,7 @@ void native_legacy_display_probe(void);
 void native_legacy_display_probe(void)
 {
 }
+
+// ArmCpu probes this optional XNU hook before enabling platform sleep.
+typedef unsigned int boolean_t;
+void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = 0;
