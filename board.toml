@@ -60,7 +60,7 @@ windows = [
 ]
 
 [kernel]
-defconfig = "elish_defconfig"        # 阶段 1；后续阶段见 configs/elish_{ufs,display_touch,owner}_defconfig
+defconfig = "elish_ufs_defconfig"    # 阶段 2（UFS）；阶段 1 为 elish_defconfig
 
 # 官方必填：静态库构建脚本，在链接内核前**按顺序**执行。
 # 缺一条且没有对应 `*_ARCHIVE` 路径时，内核步骤会以
@@ -115,6 +115,7 @@ archives = [
   "build-arm-driver.py ArmDTPlatform",
   "build-arm-driver.py ArmCpu",
   "build-arm-driver.py NativeAES",
+  "build-arm-driver.py NativeUfs",
   "build-native-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-link-stubs.py",
@@ -283,6 +284,7 @@ kernel_args = [
   "kt_fixed_zones=120",
   "armcpu-diagnostics=1",
   "sheng-pmgr=2",
+  "native-ufs-probe=2",                # 阶段 2 第一步：只读 GCC/UFSHCI 寄存器后 panic，不访问存储
   "-no_slto_panic",
   "ml-timeout-lock-panic-scale=40",
   # TODO(elish): 屏蔽蜂窝/定位等服务（elish 是 5G 机型；sheng 的名单是板级专属，需要重定）
