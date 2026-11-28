@@ -263,6 +263,7 @@ dram_size = "0x200000000"          # 256 GB storage tier => 8 GiB variant (elish
                                    # matches enuma 8 GiB measured unit (MemTotal 7793540 kB). Re-confirm on first boot.
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # 主仓库的脚本（--skip-setup 用）
 panic_screen = true                  # 把 panic 屏打进 payload 里的内核副本：无 UART 时唯一的内核输出
+panic_reset = 8                      # 画完 panic 后 8 秒自动 PSCI 复位回 fastboot，主机随即用 ramoops 读取器取日志
 # 与 sheng/pipa/umi 相同 IPSW 的两个原始 trust cache 哈希；现在可用公开脚本导出：
 #   UniXNU/scripts/build-original-system-trust.py + make-owner-trust-bundle.py
 trust_cache_sha256 = [

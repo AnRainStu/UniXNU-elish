@@ -33,12 +33,25 @@ struct ctx {
   u32 rb, w, h, x, y;
   u8  *log;   /* kernel buffer that also receives the formatted message (PANIC_TEXT), 0 = none */
   u32 logn;
+  volatile u8 *ramoops;   /* mapped Android ramoops console zone, 0 = none */
+  u32 rstart, rsize;
 };
+
+#ifndef ML_IO_MAP_WCOMB
+#define ML_IO_MAP_WCOMB 0UL
+#endif
+#ifndef PANIC_RESET_SECS
+#define PANIC_RESET_SECS 0
+#endif
+#define RAMOOPS_BASE 0xB0000000UL
+#define RAMOOPS_SIZE 0x200000UL
+#define RAMOOPS_SIG  0x43474244u   /* "DBGC" */
+#define RAMOOPS_DATA (RAMOOPS_SIZE - 12)
 
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
-#define PANIC_TEXT_BYTES 256
+#define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
 __attribute__((noreturn)) static void park (void)
 {
@@ -55,6 +68,18 @@ static void put (struct ctx *g, u8 c)
   if (g->log && g->logn < PANIC_TEXT_BYTES - 1 && c >= 9 && c <= 126) {
     g->log[g->logn++] = (c < 32) ? ' ' : c;
     g->log[g->logn] = 0;
+  }
+
+  /* Also leave the text in the Android ramoops console zone, which survives a
+   * warm reset and which the stock kernel exposes as console-ramoops-0. */
+  if (g->ramoops) {
+    g->ramoops[12 + g->rstart] = c;
+    g->rstart = (g->rstart + 1 == RAMOOPS_DATA) ? 0 : g->rstart + 1;
+    if (g->rsize < RAMOOPS_DATA) {
+      g->rsize++;
+    }
+    *(volatile u32 *)(g->ramoops + 4) = g->rstart;
+    *(volatile u32 *)(g->ramoops + 8) = g->rsize;
   }
 
   if (c == '\n') {
@@ -240,6 +265,27 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.y = g.h / 8;
   g.log = 0;
   g.logn = 0;
+  g.ramoops = 0;
+  g.rstart = 0;
+  g.rsize = 0;
+  if (ML_IO_MAP_WCOMB) {
+    typedef void *(*map_fn) (u64, u64);
+    volatile u8 *p = (volatile u8 *)((map_fn)ML_IO_MAP_WCOMB) (RAMOOPS_BASE, RAMOOPS_SIZE);
+    if (p) {
+      u32 start = *(volatile u32 *)(p + 4), size = *(volatile u32 *)(p + 8);
+      if (*(volatile u32 *)p != RAMOOPS_SIG || start >= RAMOOPS_DATA || size > RAMOOPS_DATA) {
+        *(volatile u32 *)p = RAMOOPS_SIG;
+        *(volatile u32 *)(p + 4) = 0;
+        *(volatile u32 *)(p + 8) = 0;
+        start = 0;
+        size = 0;
+      }
+      g.ramoops = p;
+      g.rstart = start;
+      g.rsize = size;
+      text (&g, "\nXNU: ");
+    }
+  }
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
       *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
@@ -252,17 +298,24 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     g.log = (u8 *)PANIC_TEXT;
   }
   format (&g, fmt, args);
+  /* The return addresses up the frame pointer chain: the exception entry links the panic's frames to the code that faulted, so this
+   * names the callers the message leaves out. Stops at a pointer outside the kernel's range, a misaligned one or one that does not
+   * move up the stack. */
+  {
+    const u64 *fp = (const u64 *)__builtin_frame_address (0);
+    text (&g, "\nframes");
+    for (unsigned i = 0; i < 24; i++) {
+      const u64 at = (u64)fp;
+      if (at < 0xfffffff000000000UL || (at & 15)) break;
+      const u64 next = fp[0], lr = fp[1] & 0x0000007fffffffffUL;   /* the return address without its pointer authentication bits */
+      put (&g, ' ');
+      number (&g, lr | 0xffffff8000000000UL, 16, 16, 1);
+      if (next <= at) break;
+      fp = (const u64 *)next;
+    }
+  }
   g.log = 0;
   __asm__ volatile ("dsb sy");
-  /* Sample the active CPU translation regime, without changing it. This is
-   * panic-time evidence only; it does not establish early mappings or EL0 ABI. */
-  {
-    u64 tcr, sctlr;
-    __asm__ volatile ("mrs %0, tcr_el1" : "=r" (tcr));
-    __asm__ volatile ("mrs %0, sctlr_el1" : "=r" (sctlr));
-    hex (&g, "\nTCR=", tcr);
-    hex (&g, "\nSCTLR=", sctlr);
-  }
   /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
    * Values are sampled at panic time and need not form an atomic VM snapshot. */
   (void)MAX_MEM;
@@ -272,6 +325,22 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   mark[0] = 0xC0FFEE11u;
   mark[1] = 0x5CEEDA7Au;
   __asm__ volatile ("dsb sy");
+#if PANIC_RESET_SECS > 0
+  {
+    u64 freq, start, now;
+    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+    __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
+    do {
+      __asm__ volatile ("wfe");
+      __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+    } while (now - start < freq * (u64)PANIC_RESET_SECS);
+    /* PSCI SYSTEM_RESET: the firmware prepared the PON for warm resets, so the
+     * ramoops text above survives into fastboot and the stock-kernel reader. */
+    __asm__ volatile ("movz w0, #0x0009\n\tmovk w0, #0x8400, lsl #16\n\t"
+                      "mov x1, xzr\n\tmov x2, xzr\n\tmov x3, xzr\n\tsmc #0"
+                      ::: "x0", "x1", "x2", "x3", "memory");
+  }
+#endif
   park ();
 }
 

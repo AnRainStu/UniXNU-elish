@@ -31,12 +31,12 @@ not match. Offsets are specific to the kernel built by build-xnu-4k-baseline.sh.
 """
 import argparse
 import os
-import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unixnu.util import tool
 
 ENTRY_VA = 0xFFFFFFF00B9D0488        # LC_UNIXTHREAD pc, `b start_first_cpu`
 START_FIRST_CPU = 0xFFFFFFF00B9D205C
@@ -135,12 +135,16 @@ _start:
 
 def kernel_symbols(kernel):
     """Address -> name for the kernel's symbols, from llvm-nm."""
-    nm = shutil.which('llvm-nm') or '/opt/homebrew/opt/llvm/bin/llvm-nm'
+    nm = tool('llvm-nm')
     table = {}
     for line in subprocess.run([nm, '-n', kernel], capture_output=True, text=True, check=True).stdout.splitlines():
         parts = line.split()
         if len(parts) == 3:
-            table.setdefault(int(parts[0], 16), parts[2])
+            try:
+                address = int(parts[0], 16)
+            except ValueError:
+                continue
+            table.setdefault(address, parts[2])
     return table
 
 
@@ -170,17 +174,21 @@ def find_call(data, symbols, function, name, occurrence):
     return hits[occurrence - 1]
 
 
-def assemble_c(source, va, workdir, symbols):
+def assemble_c(source, va, workdir, symbols, extra_definitions=()):
     """Build a freestanding C file for VA; returns (bytes, load address of the first byte, address of panic_screen).
 
     The linker may start .text a little after VA (it keeps the ELF headers in front), so the
     load address is read back from the ELF and is what the caller must write the bytes to."""
-    clang = shutil.which('clang') or '/opt/homebrew/opt/llvm/bin/clang'
-    lld = shutil.which('ld.lld') or '/opt/homebrew/opt/llvm/bin/ld.lld'
-    objcopy = shutil.which('llvm-objcopy') or '/opt/homebrew/opt/llvm/bin/llvm-objcopy'
-    nm = shutil.which('llvm-nm') or '/opt/homebrew/opt/llvm/bin/llvm-nm'
+    clang = tool('clang')
+    lld = tool('ld.lld')
+    objcopy = tool('llvm-objcopy')
+    nm = tool('llvm-nm')
     # UNIXNU_UEFI is the Mu-Silicium checkout when the unixnu driver runs this script.
     font_dir = Path(os.environ.get('UNIXNU_UEFI') or ROOT / 'uefi-sheng') / 'Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib'
+    if not (font_dir / 'Font.h').is_file():
+        raise SystemExit('Panic screen requires Mu-Silicium FrameBufferSerialPortLib/Font.h; '
+                         'set --uefi PATH or [build] uefi in unixnu.local.toml '
+                         '(UNIXNU_UEFI for direct script calls)')
     obj, elf, binary = (workdir / name for name in ('panic.o', 'panic.elf', 'panic.bin'))
     definitions = []
     for macro, name, width in (('MAX_MEM', '_max_mem', 8),
@@ -200,10 +208,10 @@ def assemble_c(source, va, workdir, symbols):
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
-                    *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
+                    *definitions, *extra_definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
     script = workdir / 'panic.ld'
     script.write_text('SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
-    size = shutil.which('llvm-size') or '/opt/homebrew/opt/llvm/bin/llvm-size'
+    size = tool('llvm-size')
     sizes = subprocess.run([size, '--format=berkeley', obj], capture_output=True, text=True, check=True).stdout.splitlines()[-1].split()
     if int(sizes[1]) or int(sizes[2]):
         # The code runs from the kernel's read-only text: a global would fault on its first store.
@@ -211,7 +219,7 @@ def assemble_c(source, va, workdir, symbols):
     subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o', elf], check=True)
     # Only .text: a plain binary dump would start at the ELF headers kept in front of it.
     subprocess.run([objcopy, '-O', 'binary', '-j', '.text', elf, binary], check=True)
-    readelf = shutil.which('llvm-readelf') or '/opt/homebrew/opt/llvm/bin/llvm-readelf'
+    readelf = tool('llvm-readelf')
     load = None
     for line in subprocess.run([readelf, '-S', elf], capture_output=True, text=True, check=True).stdout.splitlines():
         parts = line.replace('[', ' ').replace(']', ' ').split()
@@ -231,7 +239,7 @@ def assemble_c(source, va, workdir, symbols):
 
 def panic_common_entry(workdir, code, load):
     """Resolve the real alternate entry and verify its distinct argument ABI."""
-    nm = shutil.which('llvm-nm') or '/opt/homebrew/opt/llvm/bin/llvm-nm'
+    nm = tool('llvm-nm')
     names = {parts[2]: int(parts[0], 16)
              for line in subprocess.check_output([nm, workdir / 'panic.elf'], text=True).splitlines()
              if len(parts := line.split()) == 3}
@@ -337,12 +345,37 @@ def branch(from_va, to_va):
     return 0x14000000 | (delta & 0x3FFFFFF)
 
 
+def text_tail_padding(data, minimum):
+    """Zero padding at the end of the executable segment, if it can hold `minimum` bytes.
+
+    Later XNU builds leave a few KiB of unused file-backed zeros after the last
+    section of __TEXT. The panic screen uses it when the entry-area caves are too
+    small for the ramoops writer and the timed reset.
+    """
+    # The base __TEXT segment carries executable code and, after its last
+    # section, file-backed zero padding. Try it first, then the segment that
+    # holds the entry point.
+    candidates = [min(SEGMENTS, key=lambda s: s[2])]
+    entry_segment = next(s for s in SEGMENTS if s[0] <= ENTRY_VA < s[0] + min(s[1], s[3]))
+    candidates.append(entry_segment)
+    for vmaddr, vmsize, fileoff, filesize in candidates:
+        end_file = fileoff + min(vmsize, filesize)
+        start = end_file
+        while start > fileoff and data[start - 1] == 0:
+            start -= 1
+        va = (vmaddr + (start - fileoff) + 15) & ~15
+        end = vmaddr + min(vmsize, filesize)
+        if end - va >= minimum and abs(PANIC_VA - va) < (1 << 27):
+            return va, end
+    return None
+
+
 def assemble(source, va, symbols, workdir):
     asm, obj, elf, binary = (workdir / name for name in ('cave.S', 'cave.o', 'cave.elf', 'cave.bin'))
     asm.write_text(source)
-    clang = shutil.which('clang') or '/opt/homebrew/opt/llvm/bin/clang'
-    lld = shutil.which('ld.lld') or '/opt/homebrew/opt/llvm/bin/ld.lld'
-    objcopy = shutil.which('llvm-objcopy') or '/opt/homebrew/opt/llvm/bin/llvm-objcopy'
+    clang = tool('clang')
+    lld = tool('ld.lld')
+    objcopy = tool('llvm-objcopy')
     subprocess.run([clang, '--target=aarch64-none-elf', '-c', asm, '-o', obj], check=True)
     subprocess.run([lld, f'-Ttext={va:#x}', *[f'--defsym={name}={value:#x}' for name, value in symbols.items()], '-e', '_start', obj, '-o', elf], check=True)
     subprocess.run([objcopy, '-O', 'binary', elf, binary], check=True)
@@ -356,7 +389,10 @@ def main():
     parser.add_argument('--reset-after', metavar='SYMBOL', help='place the reset after this call in arm_init instead of stage 3')
     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
+    parser.add_argument('--panic-reset', type=int, default=0,
+                        help='after drawing a panic, wait this many seconds, then PSCI SYSTEM_RESET (0 = park)')
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
+    parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
     args = parser.parse_args()
@@ -364,6 +400,47 @@ def main():
         raise SystemExit('--reset-before requires --reset-after')
     data = bytearray(args.kernel.read_bytes())
     load_segments(data)
+    if args.watchdog_wait:
+        if not 1 <= args.reset_delay <= 3600:
+            parser.error('--watchdog-wait requires --reset-delay in 1..3600')
+        entry = unixthread_pc(data)
+        cave = entry + 4
+        offset = file_offset(cave)
+        if struct.unpack_from('<I', data, file_offset(entry))[0] >> 26 != 0b000101:
+            raise SystemExit('Require the branch-only kernel entry')
+        source = f'''.text
+.global _start
+_start:
+  mrs x1, cntpct_el0
+  mrs x2, cntfrq_el0
+  mov x3, #{args.reset_delay}
+  madd x2, x2, x3, x1
+1:
+  isb
+  mrs x1, cntpct_el0
+  cmp x1, x2
+  b.lo 1b
+  movz w0, #0x0009
+  movk w0, #0x8400, lsl #16
+  mov x1, xzr
+  mov x2, xzr
+  mov x3, xzr
+  smc #0
+2:
+  wfe
+  b 2b
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            code = assemble(source, cave, {}, Path(tmp))
+        if len(code) > 0x100:
+            raise SystemExit('Watchdog probe exceeds the entry padding')
+        if len(data[offset:offset + len(code)]) != len(code) or any(data[offset:offset + len(code)]):
+            raise SystemExit('Kernel entry padding must be empty across the watchdog probe')
+        data[offset:offset + len(code)] = code
+        struct.pack_into('<I', data, file_offset(entry), branch(entry, cave))
+        args.kernel.write_bytes(data)
+        print(f'Watchdog wait at kernel entry; PSCI fallback after {args.reset_delay}s')
+        return
     kernel_names = rebase(args.kernel, data)
 
     def word(va):
@@ -401,15 +478,31 @@ def main():
     for site, stage, _ in sites:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
-        # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
-        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
-            raise SystemExit('panic() or the panic screen padding is not as expected')
+        if word(PANIC_VA) in (0, 0xFFFFFFFF):
+            raise SystemExit('panic() is not the expected function')
+        # The ramoops writer and the timed reset no longer fit the entry caves.
+        # Prefer the zero padding at the end of __TEXT, then fall back to the
+        # cave area right after the last probe in use.
+        tail = text_tail_padding(data, 0x1000)
+        if tail is not None:
+            PANIC_CAVE, panic_limit = tail
+        else:
+            PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
+            panic_limit = PANIC_CAVE_END
+        if any(data[file_offset(PANIC_CAVE):file_offset(panic_limit)]):
+            raise SystemExit(f'panic screen padding at {PANIC_CAVE:#x} is not empty')
         with tempfile.TemporaryDirectory() as tmp:
-            code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
+            extra = []
+            if '_ml_io_map_wcomb' in kernel_names:
+                extra.append(f'-DML_IO_MAP_WCOMB={kernel_names["_ml_io_map_wcomb"]:#x}UL')
+            if args.panic_reset:
+                if not 0 < args.panic_reset <= 3600:
+                    parser.error('--panic-reset must be in 1..3600')
+                extra.append(f'-DPANIC_RESET_SECS={args.panic_reset}')
+            code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names, extra)
             common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > PANIC_CAVE_END:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
+        if load + len(code) > panic_limit:
+            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {panic_limit:#x}')
         if any(data[file_offset(load):file_offset(load) + len(code)]):
             raise SystemExit(f'Padding at {load:#x} is not empty')
         data[file_offset(load):file_offset(load) + len(code)] = code
