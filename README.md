@@ -1,12 +1,32 @@
-# UniXNU-elish（pre-dump 完成态）
+# UniXNU-elish
 
-> **当前状态：pre-dump 完成态（task-16，2026-10-23）。** 目录结构与 `UniXNU-sheng` / `UniXNU-pipa` 同构；
-> **凡能从一手公开材料确定的数值都已填入并在注释里给出 `文件:行` 来源**，只剩两项真正必须上机测量的数值是
-> `TODO(elish)`：`[userdata] first_lba/last_lba` 与 `[payload] dram_size`。
-> `python3 scripts/check-elish.py` 现在给出 **0 error / 2 TODO**（退出码 0）。
-> 这个仓库仍**不能直接构建出可烧写产物**——它缺的是 UEFI 侧（`elishPkg`）与 pin 住的构建树，不是数值。
+> **当前状态（2026-12-06）：原厂 iPadOS 17.7.11（21H461）已在真机进入用户态，尚未显示 Hello 欢迎页。**
+> 实验版本通过 `fastboot boot` 临时启动；仍需本地固件、构建工具和驱动输入，尚不能从干净克隆直接复现完整镜像。
 
-设备：小米平板 5 Pro 5G（codename `elish`，SoC **SM8250-AC / 骁龙 870**，Kona）。
+设备：小米平板 5 Pro Wi-Fi（codename `elish`，SoC **SM8250-AC / 骁龙 870**，Kona）。
+
+## 当前真机进度
+
+| 子系统 | 状态 | 实测结果 |
+| --- | --- | --- |
+| UEFI / XNU | 已启动 | 原厂 ABL 接受临时启动镜像，XNU 进入 BSD 初始化 |
+| UFS / APFS | 已验证 | 原厂 OS 根卷只读挂载，SystemOS 挂载完成 |
+| Data | 已验证（易失） | RAM Data 卷可写，重启后不保留运行状态 |
+| 用户态 | 部分通过 | 原厂 `launchd` 作为 PID 1 执行；SpringBoard、backboardd、budd、logd 已启动 |
+| Adreno 650 | 部分通过 | GPU GX 上电、CP 初始化和 Metal addon 已验证；完整 UI 渲染尚未验证 |
+| 显示 | 部分通过 | 1600×2560 GOP 帧缓冲，2× UI 缩放；已抓取 CRC 校验通过的真机截图，仍显示苹果 Logo |
+| Setup Assistant | 未通过 | 尚未观察到 `Setup` 进程启动；`lsd` 多次 SIGABRT，backboardd 曾异常退出后重启 |
+| 用户态日志 | 部分通过 | root 采集进程和 USB CDC 回传已验证，统一日志尚未成功导出 |
+| 触摸及其他外设 | 待验证 | 尚未完成输入、网络、音频、电源管理等功能的实机验收 |
+
+最新候选修复补齐了 RAM Data 的 10 个空目录，通过 APFS 检查与构建，尚待真机验证。下一步检查 LaunchServices 是否恢复、`Setup` 是否启动以及实际画面是否变化。
+
+实验源码及依赖版本见 [移植检查点](measurements/ufs-screen-only/ufs-usb-cdc/ufs-nop-usb/source-checkpoint/README.md)。仓库不包含原厂固件、生成的 GPU 固件数组、完整镜像或本地构建缓存。
+
+## 历史移植准备资料（以下为 2026-10-23 前期规划）
+
+以下章节保留前期板级取证、配置设计与分阶段验收条件，历史 TODO 和预期结果不代表当前真机状态。
+
 参考实现：[UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)（唯一完整样例，SM8550）、
 [UniXNU-pipa](https://github.com/xVanTuring/UniXNU-pipa)（小米平板 6，**同 SoC**，无实机准备的最小仓库）、
 [reAAAq/UniXNU-umi](https://github.com/reAAAq/UniXNU-umi)（小米 10，**同 SoC 且真机跑通**：UEFI 菜单→UFS 根卷→launchd→持久 Data）、
