@@ -41,19 +41,11 @@ fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustC
 "044-76040-038.dmg.trustcache" = "4563bdbf6ed8f72237d45dbba3ccde432634338f95c10d79d5d4631678a97c7c"
 "044-76034-038.dmg.trustcache" = "9742f3d566369e6c48f63b3dc0740b06c243d13c6650e25bbf44616e13d6d097"
 
-# userdata 分区：**这是本文件里最主要的剩余未测量项**。
-#   root:  adb shell su -c 'sgdisk -p /dev/block/sda'        # 找 userdata 行的 First/Last sector
-#   无 root: adb shell cat /proc/partitions                  # 512B 扇区，需要换算并与 df 交叉验证
-#   块大小: adb shell su -c 'blockdev --getss /dev/block/by-name/userdata'
-#   基准：sheng/pipa/umi 都是 4096 字节基准（umi 实测：first 0x2c0000 / last 0x3b51ffa，那是 256 GB 的 Mi 10，
-#         与我们这台平板无关，只用来确认"必须实读"这一点）。
-#   未填之前保持 0x0：`unixnu build userdata --dry-run` 会以"镜像大于分区"报错，属于期望的响亮失败。
+# userdata：XNU 的只读 probe 10 实测 LUN 0 GPT，末尾 LBA 为含端点。
 [userdata]
-first_lba = 0x290000               # verified 3x: OS1.0.2 ROM gpt_main0.bin (userdata first=0x290000, 4096B LBA)
-                                   #            device fastboot partition-size:userdata=0x38737FB000 B
-                                   #            enuma same-board measurement (k81)
-last_lba = 0x3b037fa               # 0x290000 + 0x38737FB000/4096 - 1; identical to enuma measured value
-lba_bytes = 4096                     # measured 2026-10-23: blockdev --getss = 4096
+first_lba = 0x290000
+last_lba = 0x3b036ff
+lba_bytes = 4096
 windows = [
   { name = "OS", component = "OS" },
   { name = "SystemOS", component = "Cryptex1,SystemOS" },

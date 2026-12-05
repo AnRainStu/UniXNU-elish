@@ -201,11 +201,14 @@ def assemble_c(source, va, workdir, symbols, extra_definitions=()):
             raise SystemExit(f'Missing or invalid diagnostic symbol {name}')
         definitions.append(f'-D{macro}={address:#x}UL')
     # Optional: the board's banner buffer for the panic message (kits/sheng/BootProgress.c); kernels without it get 0 (no copy).
-    text = symbols.get('_boot_progress_panic_text')
+    text = symbols.get('_boot_progress_panic_text') or symbols.get('_elish_panic_text')
     if text is not None:
-        if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
-            raise SystemExit('Invalid _boot_progress_panic_text')
+        if not any(base <= text and text + 2048 <= base + size for base, size, _, _ in SEGMENTS):
+            raise SystemExit('Invalid panic text buffer')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
+    report = symbols.get('_elish_panic_report')
+    if report is not None:
+        definitions.append(f'-DPANIC_REPORT={report:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, *extra_definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
@@ -483,28 +486,29 @@ _start:
         # The ramoops writer and the timed reset no longer fit the entry caves.
         # Prefer the zero padding at the end of __TEXT, then fall back to the
         # cave area right after the last probe in use.
-        tail = text_tail_padding(data, 0x1000)
-        if tail is not None:
-            PANIC_CAVE, panic_limit = tail
+        candidates = [tail] if (tail := text_tail_padding(data, 0x1000)) is not None else []
+        candidates.append((max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE, PANIC_CAVE_END))
+        for PANIC_CAVE, panic_limit in candidates:
+            if any(data[file_offset(PANIC_CAVE):file_offset(panic_limit)]):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                extra = []
+                if '_ml_static_ptovirt' in kernel_names:
+                    extra.append(f'-DML_STATIC_PTOVIRT={kernel_names["_ml_static_ptovirt"]:#x}UL')
+                if args.panic_reset:
+                    if not 0 < args.panic_reset <= 3600:
+                        parser.error('--panic-reset must be in 1..3600')
+                    extra.append(f'-DPANIC_RESET_SECS={args.panic_reset}')
+                code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names, extra)
+                common_entry = panic_common_entry(Path(tmp), code, load)
+            # A tail padding too small for the code is why the next candidate is tried.
+            if load + len(code) > panic_limit:
+                continue
+            if any(data[file_offset(load):file_offset(load) + len(code)]):
+                continue
+            break
         else:
-            PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
-            panic_limit = PANIC_CAVE_END
-        if any(data[file_offset(PANIC_CAVE):file_offset(panic_limit)]):
-            raise SystemExit(f'panic screen padding at {PANIC_CAVE:#x} is not empty')
-        with tempfile.TemporaryDirectory() as tmp:
-            extra = []
-            if '_ml_io_map_wcomb' in kernel_names:
-                extra.append(f'-DML_IO_MAP_WCOMB={kernel_names["_ml_io_map_wcomb"]:#x}UL')
-            if args.panic_reset:
-                if not 0 < args.panic_reset <= 3600:
-                    parser.error('--panic-reset must be in 1..3600')
-                extra.append(f'-DPANIC_RESET_SECS={args.panic_reset}')
-            code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names, extra)
-            common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > panic_limit:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {panic_limit:#x}')
-        if any(data[file_offset(load):file_offset(load) + len(code)]):
-            raise SystemExit(f'Padding at {load:#x} is not empty')
+            raise SystemExit(f'no empty cave fits the panic screen ({len(code):#x} bytes)')
         data[file_offset(load):file_offset(load) + len(code)] = code
         struct.pack_into('<I', data, file_offset(PANIC_VA), branch(PANIC_VA, entry))
         common = kernel_names.get('_panic_trap_to_debugger')

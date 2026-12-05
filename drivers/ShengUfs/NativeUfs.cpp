@@ -16,6 +16,9 @@ extern const struct vr_crypto vr_xnu_crypto;
 extern const uint8_t verified_root_key[];
 }
 #endif
+// Board hook from the USB diagnostic object: writes the restart reason and asks
+// PSCI for a warm bootloader reset. Returns only when the reset did not happen.
+extern "C" int boot_reset_bootloader (char *text, unsigned size) __attribute__((weak));
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
@@ -32,10 +35,15 @@ extern const uint8_t verified_root_key[];
 #include "GccUfs.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
-#include "SmmuTakeover.h"
+#include "SmmuStreams8250.h"
+
 
 static UfsRootDiagnostics gRootDiagnostic;
 static bool gRootDiagnosticEnabled;
+static uintptr_t gProbeLog;
+// The probe's console-ring mapping outlives the probe block: destroying a local
+// OSSharedPtr<IOMemoryMap> there was the last code before the direct path stopped.
+static OSSharedPtr<IOMemoryMap> gProbeLogMap;
 static void rootDiagnosticFailure (const char *reason);
 
 extern "C" {
@@ -237,28 +245,6 @@ static uint32_t getBe32 (const uint8_t *at)
 }
 }
 
-static void cacheClean (const void *start, size_t length)
-{
-  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~uintptr_t (63);
-  uintptr_t end = reinterpret_cast<uintptr_t> (start) + length;
-  for (; address < end; address += 64) {
-    __asm__ volatile ("dc cvac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
-
-static void cacheCleanInvalidate (const void *start, size_t length)
-{
-  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~uintptr_t (63);
-  uintptr_t end = reinterpret_cast<uintptr_t> (start) + length;
-  for (; address < end; address += 64) {
-    __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
-
-// The region is mapped as device memory: only aligned element-sized stores are allowed
-// (bzero's block zeroing faulted on hardware, 2026-10-17).
 static void zero32 (void *start, size_t length)
 {
   volatile uint32_t *word = static_cast<volatile uint32_t *> (start);
@@ -268,10 +254,44 @@ static void zero32 (void *start, size_t length)
 }
 
 
-// Give the UFS stream a pass-through mapping the way Linux does on this firmware.
+extern "C" size_t qcom_usb_debug_write (const void *, size_t) __attribute__((weak));
+extern "C" int qcom_usb_debug_wait_drained (unsigned int) __attribute__((weak));
+// Ring-only mode: the firmware console ring at 0xb0000000 is written before any USB
+// traffic, so a later hang cannot hide the breadcrumb that preceded it. Set by the
+// direct probe, whose USB console has been observed to stop mid-boot.
+static bool gRingOnlyLog;
+static volatile uint8_t *appendNopLog (uintptr_t base, const char *text)
+{
+  constexpr uint32_t capacity = 0x200000 - 12;
+  const char *start = text;
+  uint32_t next = read32 (base, 4);
+  uint32_t size = read32 (base, 8);
+  if (read32 (base, 0) != 0x43474244 || next >= capacity || size > capacity) return nullptr;
+  auto bytes = reinterpret_cast<volatile uint8_t *> (base + 12);
+  auto first = bytes + next;
+  for (; *text; ++text) {
+    bytes[next] = static_cast<uint8_t> (*text);
+    next = (next + 1 == capacity) ? 0 : next + 1;
+    if (size < capacity) ++size;
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (base, 4, next);
+  write32 (base, 8, size);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  if (!gRingOnlyLog && &qcom_usb_debug_write) {
+    const char *end = start;
+    while (*end != '\0') ++end;
+    (void)qcom_usb_debug_write (start, static_cast<size_t> (end - start));
+    if (&qcom_usb_debug_wait_drained) (void)qcom_usb_debug_wait_drained (200);
+  }
+  return first;
+}
+
+// Give a stream a pass-through mapping the way Linux does on this firmware.
 // Hardware 2026-10-17: after hand-off apps_smmu has sCR0 = 0x002f0406 (USFCFG=1, unmatched
-// streams fault), no stream-match entry for the UFS host (ID 0x60, `iommus = <&apps_smmu 0x60
-// 0x0>` in the board DT), a TYPE=BYPASS S2CR reads back as FAULT, and sCR0 writes are ignored.
+// streams fault), a TYPE=BYPASS S2CR reads back as FAULT, and sCR0 writes are ignored.
+// (2026-11-29: the stock elish DTB gives ufshc@1d84000 no `iommus`, so UFS is not routed
+// here at all; this path serves the streams that do arrive translated.)
 // Linux (drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c, qcom_smmu_cfg_probe + qcom_smmu_write_s2cr,
 // "bypass_quirk") meets exactly this: it reserves the LAST context bank (num_context_banks-1),
 // writes SCTLR=0 (stage 1 disabled) and CBAR.TYPE=S1_TRANS_S2_BYPASS there, and maps a bypass
@@ -286,59 +306,64 @@ static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, u
   if (!smmu) {
     panic ("NATIVE_UFS smmu: map failed");
   }
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
+  // SM8250 routes UFS over two streams (0xe0, 0x4e0); with no match the SMMU refuses the
+  // controller's DMA and the doorbell never clears. This is umi's tested two-stream plan.
+  UmiSmmuPlan plan = planUmiSmmu (dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
   gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
   gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.smmuSlot = plan.slot;
+  gRootDiagnostic.smmuSlot = plan.slot[0];
   if (plan.error) {
     gRootDiagnostic.stage = "SMMU planning";
     gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
-    gRootDiagnostic.smr = plan.smr; gRootDiagnostic.s2cr = plan.s2cr;
-    rootDiagnosticFailure (plan.error);
-    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);
+    rootDiagnosticFailure ("SMMU planning");
+    panic ("NATIVE_UFS smmu: plan error=%u dma=%llx bytes=%llx id1=%08x id2=%08x",
+           plan.error, dma, bytes, read32 (smmu, 0x24), read32 (smmu, 0x28));
   }
-  unsigned bank = plan.bank, index = plan.slot;
-  uintptr_t cb = smmu + (plan.pages + bank) * 4096;
-  const char *failure = configureUfsSmmu (plan, stream,
+  unsigned failure = configureUmiSmmu (plan,
     [smmu](unsigned offset) { return read32 (smmu, offset); },
     [smmu](unsigned offset, uint32_t value) {
       write32 (smmu, offset, value);
       __asm__ volatile ("dsb sy" ::: "memory");
     });
-  uint32_t smr = read32 (smmu, 0x800 + 4 * index), s2cr = read32 (smmu, 0xc00 + 4 * index);
-  uint32_t cbar = read32 (smmu, 0x1000 + 4 * bank), sctlr = read32 (cb, 0x0);
+  uint32_t smr = read32 (smmu, 0x800 + 4 * plan.slot[0]), s2cr = read32 (smmu, 0xc00 + 4 * plan.slot[0]);
+  uint32_t cbar = read32 (smmu, 0x1000 + 4 * plan.bank), sctlr = read32 (smmu, (plan.pages + plan.bank) * 4096);
   gRootDiagnostic.smr = smr; gRootDiagnostic.s2cr = s2cr;
   gRootDiagnostic.cbar = cbar; gRootDiagnostic.sctlr = sctlr;
-  gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);
+  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * plan.bank);
   if (failure) {
     gRootDiagnostic.stage = "SMMU readback";
     gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
-    rootDiagnosticFailure (failure);
-    panic ("NATIVE_UFS smmu: %s idx=%u bank=%u cba2r=%x", failure, index, bank,
+    rootDiagnosticFailure ("SMMU readback");
+    panic ("NATIVE_UFS smmu: configure error=%u bank=%u cba2r=%x", failure, plan.bank,
            gRootDiagnostic.cba2r);
   }
-  report[0] = index | (bank << 16);
+  report[0] = plan.slot[0] | (plan.bank << 16);
   report[1] = cbar;
   report[2] = sctlr;
 }
 
 void NativeUfs::adoptAndRead (unsigned level)
 {
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: adopt entered\n");
   OSSharedPtr<IOMemoryMap> hcMap;
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: mapping controller\n");
   uintptr_t hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, hcMap);
   if (!hc) {
     panic ("NATIVE_UFS adopt: controller map failed");
   }
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: controller mapped\n");
   // The controller's own request list is the one region its DMA is known to reach
   // (hardware 2026-10-17: a kernel-allocated buffer at 0xf080f000 reset the system when the
   // first command was issued, and nothing below 0xc8000000 is allocatable). The firmware
   // zeroed it; use 16 KiB from UTRLBA as ordinary cached memory (the DT marks the host
   // dma-coherent). Test instrument only: the kernel may also own these pages.
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: reading firmware UTRLBA\n");
   uint64_t fwList = (uint64_t (read32 (hc, 0x54)) << 32) | read32 (hc, 0x50);
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: firmware UTRLBA read\n");
   if (!fwList || (fwList & 0xfff)) {
     panic ("NATIVE_UFS adopt: no usable firmware list base=%llx", fwList);
   }
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: mapping firmware UTRLBA region\n");
   IOMemoryDescriptor *region = IOMemoryDescriptor::withPhysicalAddress (fwList, 16384, kIODirectionInOut);
   OSSharedPtr<IOMemoryMap> regionMap;
   if (region) {
@@ -348,10 +373,9 @@ void NativeUfs::adoptAndRead (unsigned level)
   if (!regionMap) {
     panic ("NATIVE_UFS adopt: firmware list map failed base=%llx", fwList);
   }
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: firmware UTRLBA region mapped\n");
   uint8_t *virt = reinterpret_cast<uint8_t *> (regionMap->getVirtualAddress ());
   uint64_t phys = fwList;
-  zero32 (virt, 16384);
-  cacheClean (virt, 16384);
   // Layout: [0,4096) request list (slot 0 used), [4096,5120) command + response UPIU +
   // PRDT, [8192,16384) data.
   const uint32_t ucdOffset = 4096, rspOffset = 512, prdtOffset = 1024, dataOffset = 8192;
@@ -362,20 +386,36 @@ void NativeUfs::adoptAndRead (unsigned level)
   }
   OSSharedPtr<IOMemoryMap> smmuMap;
   uint32_t smmuReport[3] = { 0, 0, 0 };
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: stopping firmware queue\n");
   write32 (hc, 0x24, 0);            // mask interrupts
   write32 (hc, 0x60, 0);            // stop the firmware's request list
   __asm__ volatile ("dsb sy" ::: "memory");
   unsigned stopLoops = 10000;
   while ((read32 (hc, 0x60) & 1) && stopLoops--) IODelay (10);
   if (read32 (hc, 0x60) & 1) panic ("NATIVE_UFS adopt: request list did not stop");
-  smmuBypassStream (0x60, smmuMap, smmuReport, phys, 16384);
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: firmware queue stopped\n");
+  // The hardware stream does not depend on which request list is used: the direct path
+  // needs the same two-stream apps-SMMU routing as the owned-DMA path.
+  smmuBypassStream (0xe0, smmuMap, smmuReport, phys, 16384);
+  if (gProbeLog) {
+    char smmuState[96];
+    snprintf (smmuState, sizeof (smmuState), "XNU DIRECT NOP: SMMU smr=%08x s2cr=%08x cbar=%08x\n",
+              gRootDiagnostic.smr, gRootDiagnostic.s2cr, gRootDiagnostic.cbar);
+    appendNopLog (gProbeLog, smmuState);
+  }
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: clearing firmware slot\n");
+  zero32 (virt, 16384);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: firmware slot cleared\n");
   write32 (hc, 0x50, static_cast<uint32_t> (phys));
   write32 (hc, 0x54, static_cast<uint32_t> (phys >> 32));
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: request list base replaced\n");
   write32 (hc, 0x20, 0xffffffffU);  // clear stale status
   write32 (hc, 0x60, 1);
   if (!waitSet (hc, 0x30, 0x2, 100000)) {
     panic ("NATIVE_UFS adopt: request list not ready hcs=%08x", read32 (hc, 0x30));
   }
+  if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: request list ready\n");
   if (level == 3) {
     panic ("NATIVE_UFS adopt: list replaced\n"
            "phys=%llx hcs=%08x->%08x\n"
@@ -414,9 +454,11 @@ void NativeUfs::adoptAndRead (unsigned level)
       *reinterpret_cast<uint32_t *> (prd + 4) = static_cast<uint32_t> (dataPhys >> 32);
       *reinterpret_cast<uint32_t *> (prd + 12) = length - 1;
     }
-    cacheClean (virt, 16384);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: doorbell next\n");
     write32 (hc, 0x20, 0xffffffffU);
     write32 (hc, 0x58, 1);          // ring slot 0
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: doorbell returned\n");
     UfsResult result = { 0xf, 0xff, 0xff, 0, 0, 0 };
     bool done = false;
     for (unsigned loops = 0; loops < 100000; loops++) {
@@ -426,7 +468,7 @@ void NativeUfs::adoptAndRead (unsigned level)
       }
       IODelay (1);
     }
-    cacheCleanInvalidate (virt, 16384);
+    __asm__ volatile ("dsb sy" ::: "memory");
     if (!done) {
       return result;
     }
@@ -439,6 +481,12 @@ void NativeUfs::adoptAndRead (unsigned level)
     result.seg = (uint32_t (rsp[10]) << 8) | rsp[11];
     result.senseLen = (uint32_t (rsp[32]) << 8) | rsp[33];
     result.sense = ((rsp[36] & 0xfU) << 16) | (uint32_t (rsp[46]) << 8) | rsp[47];
+    if (gProbeLog) {
+      char text[160];
+      snprintf (text, sizeof (text), "XNU DIRECT NOP: completed ocs=%x response=%02x scsi=%02x\n",
+                result.ocs, result.response, result.scsi);
+      appendNopLog (gProbeLog, text);
+    }
     return result;
   };
 
@@ -448,6 +496,7 @@ void NativeUfs::adoptAndRead (unsigned level)
   auto query = [&] (unsigned kind, uint8_t opcode, uint8_t idn, uint32_t *value, uint32_t *respByte) -> uint32_t {
     uint8_t *utrd = virt;
     uint8_t *ucd = virt + ucdOffset;
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: nop zeroing descriptors\n");
     zero32 (utrd, 32);
     zero32 (ucd, 1024 + 16);
     if (kind == 0) {
@@ -466,9 +515,14 @@ void NativeUfs::adoptAndRead (unsigned level)
     *reinterpret_cast<uint32_t *> (utrd + 20) = static_cast<uint32_t> (ucdPhys >> 32);
     *reinterpret_cast<uint32_t *> (utrd + 24) = (512U >> 2) | ((rspOffset >> 2) << 16);
     *reinterpret_cast<uint32_t *> (utrd + 28) = (prdtOffset >> 2) << 16;
-    cacheClean (virt, 16384);
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: nop descriptors written\n");
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: nop descriptors cleaned\n");
     write32 (hc, 0x20, 0xffffffffU);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: nop doorbell next\n");
     write32 (hc, 0x58, 1);
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: nop doorbell written\n");
     bool done = false;
     for (unsigned loops = 0; loops < 100000; loops++) {
       if (!(read32 (hc, 0x58) & 1)) {
@@ -477,7 +531,13 @@ void NativeUfs::adoptAndRead (unsigned level)
       }
       IODelay (1);
     }
-    cacheCleanInvalidate (virt, 16384);
+    if (gProbeLog) {
+      char text[128];
+      snprintf (text, sizeof (text), "XNU DIRECT NOP: nop poll done=%u db=%08x is=%08x\n",
+                done, read32 (hc, 0x58), read32 (hc, 0x20));
+      appendNopLog (gProbeLog, text);
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
     if (!done) {
       return 0xf;
     }
@@ -486,6 +546,26 @@ void NativeUfs::adoptAndRead (unsigned level)
     *value = getBe32 (rsp + 20);
     return *reinterpret_cast<volatile uint32_t *> (utrd + 8) & 0xff;
   };
+  if (level == 17) {
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU DIRECT NOP: preparing NOP OUT\n");
+    uint32_t value = 0, response = 0;
+    uint32_t ocs = query (0, 0, 0, &value, &response);
+    if (gProbeLog) {
+      char text[192];
+      snprintf (text, sizeof (text),
+                "XNU DIRECT NOP: RESULT phys=%llx ocs=%x response=%08x hcs=%08x is=%08x db=%08x\n",
+                phys, ocs, response, read32 (hc, 0x30), read32 (hc, 0x20), read32 (hc, 0x58));
+      appendNopLog (gProbeLog, text);
+    }
+    // Return to fastboot on our own so the ring can be read without a manual reset.
+    if (&boot_reset_bootloader) {
+      char why[64];
+      boot_reset_bootloader (why, sizeof (why));
+    }
+    panic ("NATIVE_UFS direct NOP\n"
+           "phys=%llx ocs=%x response=%08x hcs=%08x is=%08x db=%08x",
+           phys, ocs, response, read32 (hc, 0x30), read32 (hc, 0x20), read32 (hc, 0x58));
+  }
   // Device state before waking it. Hardware 2026-10-17: NOP OUT answers, fDeviceInit = 0 (done),
   // bCurrentPowerMode = 0x33 (UFS-PowerDown) and every LU returns NOT READY. Linux resumes the
   // device with START STOP UNIT (power condition ACTIVE) to the UFS Device well-known LU 0xD0
@@ -551,13 +631,25 @@ void NativeUfs::adoptAndRead (unsigned level)
   if (level == 9) {
     // Read-only GPT survey of LUN 0 (4096-byte blocks): header fields and CRCs for before/after
     // comparison, then every non-empty entry among the first 64. Nothing is written.
+    auto stop = [&] (const char *text) {
+      if (gProbeLog) appendNopLog (gProbeLog, text);
+      if (&boot_reset_bootloader) {
+        char why[64];
+        boot_reset_bootloader (why, sizeof (why));
+      }
+      panic ("%s", text);
+    };
+    char line[192];
     if (blockSize[0] != 4096) {
-      panic ("NATIVE_UFS gpt: unexpected LUN0 block size %08x", blockSize[0]);
+      snprintf (line, sizeof (line), "NATIVE_UFS gpt: unexpected LUN0 block size %08x\n", blockSize[0]);
+      stop (line);
     }
     uint8_t rd[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
     UfsResult h = command (0, rd, 10, true, 4096);
     if (h.ocs != 0 || h.scsi != 0) {
-      panic ("NATIVE_UFS gpt: header read failed ocs=%x resp=%x scsi=%x", h.ocs, h.response, h.scsi);
+      snprintf (line, sizeof (line), "NATIVE_UFS gpt: header read failed ocs=%x resp=%x scsi=%x\n",
+                h.ocs, h.response, h.scsi);
+      stop (line);
     }
     const uint8_t *hdr = virt + dataOffset;
     auto le32 = [] (const uint8_t *at) -> uint32_t {
@@ -572,14 +664,17 @@ void NativeUfs::adoptAndRead (unsigned level)
     uint32_t entCount = le32 (hdr + 80), entSize = le32 (hdr + 84);
     uint32_t guid0 = le32 (hdr + 56), guid1 = le32 (hdr + 60), guid2 = le32 (hdr + 64), guid3 = le32 (hdr + 68);
     if (sig0 != 0x20494645U || sig1 != 0x54524150U || entSize != 128 || entLba > 64) {
-      panic ("NATIVE_UFS gpt: unexpected header sig=%08x %08x esz=%u elba=%llx", sig0, sig1, entSize, entLba);
+      snprintf (line, sizeof (line), "NATIVE_UFS gpt: unexpected header sig=%08x %08x esz=%u elba=%llx\n",
+                sig0, sig1, entSize, entLba);
+      stop (line);
     }
     uint32_t shown = entCount > 64 ? 64 : entCount;
     uint32_t blocks = (shown * 128 + 4095) / 4096;
     uint8_t rd2[10] = { 0x28, 0, 0, 0, 0, uint8_t (entLba), 0, 0, uint8_t (blocks), 0 };
     UfsResult e = command (0, rd2, 10, true, blocks * 4096);
     if (e.ocs != 0 || e.scsi != 0) {
-      panic ("NATIVE_UFS gpt: entries read failed ocs=%x scsi=%x", e.ocs, e.scsi);
+      snprintf (line, sizeof (line), "NATIVE_UFS gpt: entries read failed ocs=%x scsi=%x\n", e.ocs, e.scsi);
+      stop (line);
     }
     const uint8_t *ents = virt + dataOffset;
     static char text[3400];
@@ -611,7 +706,7 @@ void NativeUfs::adoptAndRead (unsigned level)
       listed++;
     }
     snprintf (text + used, sizeof (text) - used, "\nlisted=%u", listed);
-    panic ("%s", text);
+    stop (text);
   }
   // INQUIRY of LUN 0: vendor/product bytes 8..23.
   uint8_t inquiry[6] = { 0x12, 0, 0, 0, 36, 0 };
@@ -711,44 +806,56 @@ void NativeUfs::dumpFirmwareList (void)
          ucdPhys, ucd0, ucd1, ucd2, ucd3);
 }
 
-// Read-only dump of the apps SMMU (apps_smmu@15000000) global register space and the stream
-// match entry for the UFS stream ID 0x60 (native-ufs-probe=7). SMMUv2 layout: sCR0 0x0,
-// IDR0 0x20, sGFSR 0x48, SMR(n) 0x800+4n, S2CR(n) 0xc00+4n. Nothing is written.
+// Read the firmware's live queue and SMMU routes together (native-ufs-probe=7).
 void NativeUfs::inspectSmmu (void)
 {
-  OSSharedPtr<IOMemoryMap> map;
-  uintptr_t smmu = mapPhys (0x15000000ULL, 0x1000, map);
-  if (!smmu) {
-    panic ("NATIVE_UFS smmu: map failed");
+  constexpr unsigned smmuSize = 0x100000; // elish apps-smmu register window
+  OSSharedPtr<IOMemoryMap> smmuMap, hcMap;
+  uintptr_t smmu = mapPhys (0x15000000ULL, smmuSize, smmuMap);
+  uintptr_t hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, hcMap);
+  if (!smmu || !hc) {
+    panic ("NATIVE_UFS smmu routes: map failed");
   }
   uint32_t scr0 = read32 (smmu, 0x00), idr0 = read32 (smmu, 0x20), idr1 = read32 (smmu, 0x24);
-  uint32_t gfsr = read32 (smmu, 0x48);
+  uint32_t idr2 = read32 (smmu, 0x28), gfsr = read32 (smmu, 0x48);
   unsigned count = idr0 & 0xff;
-  if (count > 128) {
-    count = 128;
+  unsigned banks = idr1 & 0xff;
+  unsigned pageBytes = idr1 & (1U << 31) ? 65536 : 4096;
+  unsigned cbBase = pageBytes << (((idr1 >> 28) & 7) + 1);
+  if (!(idr0 & (1U << 27)) || !count || !banks || cbBase != smmuSize / 2 || banks * pageBytes > cbBase) {
+    panic ("NATIVE_UFS smmu routes: unsupported geometry id0=%08x id1=%08x", idr0, idr1);
   }
-  unsigned match = 0xffff, valid = 0, typeCount[4] = { 0, 0, 0, 0 };
-  uint32_t matchSmr = 0, matchS2cr = 0;
+  bool extended = (idr0 & (1U << 8)) && (scr0 & (1U << 3));
+  char routes[256] = {};
+  unsigned valid = 0, used = 0;
+  unsigned matches[2] = {};
+  const unsigned candidateSid[] = { 0xe0, 0x4e0 }; // SM8250 Linux DTS; verify on elish.
   for (unsigned index = 0; index < count; index++) {
     uint32_t smr = read32 (smmu, 0x800 + 4 * index);
     uint32_t s2cr = read32 (smmu, 0xc00 + 4 * index);
-    if (smr & 0x80000000U) {
-      valid++;
-      typeCount[(s2cr >> 16) & 3]++;
-      uint32_t mask = (smr >> 16) & 0x7fff;
-      if (match == 0xffff && (((smr ^ 0x60U) & 0x7fffU) & ~mask) == 0) {
-        match = index;
-        matchSmr = smr;
-        matchS2cr = s2cr;
-      }
+    if (!(extended ? (s2cr & (1U << 10)) : (smr & (1U << 31)))) continue;
+    uint32_t sidBits = extended ? 0xffff : 0x7fff;
+    uint32_t mask = (smr >> 16) & sidBits;
+    for (unsigned i = 0; i < 2; i++) {
+      matches[i] += (((smr ^ candidateSid[i]) & sidBits) & ~mask) == 0;
     }
+    valid++;
+    if (valid > 4) continue;
+    unsigned bank = s2cr & 0xff;
+    uint32_t sctlr = ((s2cr >> 16) & 3) == 0 && bank < banks
+      ? read32 (smmu, cbBase + bank * pageBytes) : 0;
+    used += snprintf (routes + used, sizeof (routes) - used, "\n%02x smr=%08x s2cr=%08x sctlr=%08x",
+                     index, smr, s2cr, sctlr);
   }
-  panic ("NATIVE_UFS smmu\n"
-         "scr0=%08x idr0=%08x idr1=%08x gfsr=%08x\n"
-         "nsmr=%u valid=%u types t0=%u t1=%u t2=%u\n"
-         "sid0x60 match=%x smr=%08x s2cr=%08x",
-         scr0, idr0, idr1, gfsr, count, valid, typeCount[0], typeCount[1], typeCount[2],
-         match, matchSmr, matchS2cr);
+  unsigned last = banks - 1;
+  panic ("NATIVE_UFS smmu routes\n"
+         "id=%08x/%08x/%08x cr0=%08x fsr=%08x\n"
+         "list=%08x:%08x db=%08x tm=%08x rsr=%x\n"
+         "valid=%u/%u e0=%u 4e0=%u last=%u:%08x/%08x%s",
+         idr0, idr1, idr2, scr0, gfsr, read32 (hc, 0x54), read32 (hc, 0x50),
+         read32 (hc, 0x58), read32 (hc, 0x78), read32 (hc, 0x60),
+         valid, count, matches[0], matches[1], last, read32 (smmu, pageBytes + 4 * last),
+         read32 (smmu, cbBase + last * pageBytes), routes);
 }
 
 // Read-only context-bank survey (native-ufs-probe=8): CBAR/CBA2R in gr1 and SCTLR/TTBR0 in the
@@ -765,6 +872,12 @@ void NativeUfs::inspectContextBanks (void)
   unsigned globalPages = 1U << (((idr1 >> 28) & 7) + 1);
   if (globalPages > 128 || numCb > 128 || (globalPages + numCb) * 0x1000 > 0xd0000) {
     panic ("NATIVE_UFS cb: unexpected geometry idr1=%08x", idr1);
+  }
+  if (!numCb) {
+    panic ("NATIVE_UFS cb survey\n"
+           "ncb=0 pages=%u cbar0=0 sctlr0=0 msset=0 both0=0 first0=ffff\n"
+           "cbar[last]=0 sctlr[last]=0 cba2r[0]=%08x",
+           globalPages, read32 (smmu, 0x1800));
   }
   unsigned cbarZero = 0, sctlrZero = 0, mSet = 0, bothZero = 0;
   uint32_t firstZero = 0xffff;
@@ -815,15 +928,16 @@ struct UfsHost {
   IOLock *lock;
   bool ready;
   bool poisoned = false;
+  bool nopProbe = false;
   uintptr_t smmu = 0, cb = 0;
 };
-UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, nullptr, false };
+UfsHost gHost = {};
 
 static IOReturn recordTransport (IOReturn result, uint32_t ocs)
 {
   gRootDiagnostic.result = static_cast<uint32_t> (result);
   gRootDiagnostic.ocs = ocs;
-  if (result != kIOReturnSuccess && gRootDiagnosticEnabled) {
+  if (result != kIOReturnSuccess && gRootDiagnosticEnabled && !gHost.nopProbe) {
     // Read only the already mapped HC's status/registers used by this driver.
     gRootDiagnostic.hcs = read32 (gHost.hc, 0x30);
     gRootDiagnostic.hce = read32 (gHost.hc, 0x34);
@@ -868,21 +982,108 @@ static void cacheInvalidate (const void *start, size_t length)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
-static void hostWrite (unsigned offset, uint32_t value)
+static void hostWrite (unsigned offset, uint32_t value, volatile uint8_t *breadcrumb = nullptr)
 {
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (gHost.hc, offset, value);
-  __asm__ volatile ("dsb sy" ::: "memory");
+  // Probe only: mark that the CPU reached the next store, without touching USB or adding a barrier.
+  if (breadcrumb) *breadcrumb = '1';
+  if (breadcrumb) {
+    __asm__ volatile ("dmb ishst" ::: "memory");
+  } else {
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
 }
 
 #include "RootQueue.h"
 
+// Append to the validated firmware console ring before any panic or reset.
+extern "C" size_t qcom_usb_debug_write (const void *, size_t) __attribute__((weak));
+extern "C" int qcom_usb_debug_wait_drained (unsigned int) __attribute__((weak));
+extern "C" volatile uint32_t elish_usb_marker_ready __attribute__((weak));
+extern "C" volatile uint32_t elish_usb_marker_failed __attribute__((weak));
+
+static bool waitForUsbMarker (void)
+{
+  if (!&elish_usb_marker_ready && !&elish_usb_marker_failed) return true;
+  for (unsigned attempt = 0; attempt < 600; ++attempt) {
+    if (&elish_usb_marker_ready && elish_usb_marker_ready) return true;
+    if (&elish_usb_marker_failed && elish_usb_marker_failed) return false;
+    IOSleep (100);
+  }
+  return &elish_usb_marker_ready && elish_usb_marker_ready;
+}
+
+static void rootProbeLog (const char *text)
+{
+  if (gProbeLog) {
+    appendNopLog (gProbeLog, text);
+  } else if (qcom_usb_debug_write) {
+    qcom_usb_debug_write (text, strlen (text));
+    if (qcom_usb_debug_wait_drained) qcom_usb_debug_wait_drained (200);
+  }
+}
+
+[[noreturn]] static void probeFirmwareList (uintptr_t log)
+{
+  OSSharedPtr<IOMemoryMap> hcMap, listMap;
+  uintptr_t hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, hcMap);
+  if (!hc) panic ("NATIVE_UFS dump: controller map failed");
+  uint64_t listPhys = (uint64_t (read32 (hc, 0x54)) << 32) | read32 (hc, 0x50);
+  char text[320];
+  snprintf (text, sizeof (text), "XNU UFS LIST: UTRLBA=%016llx\n", listPhys);
+  appendNopLog (log, text);
+  if (!listPhys || (listPhys & 0x3ff)) panic ("NATIVE_UFS dump: invalid UTRLBA");
+  uintptr_t list = mapPhys (listPhys, 1024, listMap);
+  if (!list) panic ("NATIVE_UFS dump: list map failed");
+  snprintf (text, sizeof (text), "XNU UFS LIST: UTRD0 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+            read32 (list, 0), read32 (list, 4), read32 (list, 8), read32 (list, 12),
+            read32 (list, 16), read32 (list, 20), read32 (list, 24), read32 (list, 28));
+  appendNopLog (log, text);
+  panic ("NATIVE_UFS dump: firmware list captured");
+}
+
 #include "RootCommands.h"
+
+[[noreturn]] static void probeHostNop (uintptr_t log)
+{
+  if (!waitForUsbMarker ()) {
+    appendNopLog (log, "XNU NOP: USB READY marker was not received; refusing submission\n");
+    panic ("NATIVE_UFS NOP: USB READY marker was not received");
+  }
+  // Compare the global fault state without acknowledging an existing fault.
+  uint32_t before[4], after[4];
+  constexpr unsigned registers[] = { 0x48, 0x50, 0x54, 0x58 };
+  uint32_t scr0 = read32 (gHost.smmu, 0);
+  for (unsigned i = 0; i < 4; ++i) before[i] = read32 (gHost.smmu, registers[i]);
+  char text[512];
+  snprintf (text, sizeof (text), "XNU NOP: DMA=%016llx UTRLBA=%08x:%08x CAP=%08x HCS=%08x AHIT=%08x\n"
+            "XNU NOP: before HCI=%08x IS=%08x scr0=%08x gfsr=%08x syn=%08x/%08x/%08x\n",
+            gHost.phys, read32 (gHost.hc, 0x54), read32 (gHost.hc, 0x50),
+            gRootDiagnostic.cap, read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x18),
+            gRootDiagnostic.version, read32 (gHost.hc, 0x20), scr0, before[0], before[1], before[2], before[3]);
+  appendNopLog (log, text);
+  IOReturn result = hostNop (log);
+  snprintf (text, sizeof (text), "NATIVE_UFS NOP: %s result=%08x ocs=%x rsp=%08x proto=%u polls=%u isSeen=%x\n",
+            result == kIOReturnSuccess ? "NOP IN" : "failed", static_cast<uint32_t> (result),
+            gRootDiagnostic.ocs, gRootDiagnostic.response, gRootDiagnostic.protocol,
+            gRootDiagnostic.polls, gRootDiagnostic.isSeen);
+  appendNopLog (log, text);
+  for (unsigned i = 0; i < 4; ++i) after[i] = read32 (gHost.smmu, registers[i]);
+  snprintf (text, sizeof (text), "XNU NOP: apps-SMMU fault sample (read-only)\n"
+         "GFSR GFSYNR0 GFSYNR1 GFSYNR2\n"
+         "before %08x %08x %08x %08x\n"
+         "after  %08x %08x %08x %08x\n",
+          before[0], before[1], before[2], before[3], after[0], after[1], after[2], after[3]);
+  appendNopLog (log, text);
+  panic ("NATIVE_UFS NOP: %s result=%08x ocs=%x rsp=%08x", result == kIOReturnSuccess ? "NOP IN" : "failed",
+         static_cast<uint32_t> (result), gRootDiagnostic.ocs, gRootDiagnostic.response);
+}
 
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
 // `why` receives a short reason on failure.
-static bool hostBringUp (const char **why)
+static bool hostBringUp (const char **why, uintptr_t nopLog = 0, bool trace = false)
 {
   if (gHost.poisoned) {
     *why = "transport quarantined";
@@ -891,7 +1092,12 @@ static bool hostBringUp (const char **why)
   if (gHost.ready) {
     return true;
   }
+  if (!nopLog && !waitForUsbMarker ()) {
+    *why = "USB READY marker";
+    return false;
+  }
   gRootDiagnostic.stage = "controller map";
+  if (trace) rootProbeLog ("XNU UFS ROOT: mapping controller\n");
   gHost.hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, gHost.hcMap);
   if (!gHost.hc) {
     *why = "controller map";
@@ -904,13 +1110,28 @@ static bool hostBringUp (const char **why)
     gRootDiagnostic.hce = read32 (gHost.hc, 0x34);
   }
   gRootDiagnostic.stage = "DMA allocation";
-  gHost.dma = IOBufferMemoryDescriptor::inTaskWithOptions (
-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone),
-    kDmaBytes, 4096);
+  if (trace) rootProbeLog ("XNU UFS ROOT: allocating owned DMA\n");
+  const IOOptionBits options = static_cast<IOOptionBits> (kIODirectionInOut) |
+    static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits> (kIOMemoryMapperNone);
+  gHost.nopProbe = nopLog != 0;
+  // UTRLBA is a controller address, not a claim on those CPU pages. For NOP,
+  // only the request list and command descriptor pages are needed.
+  const IOByteCount required = nopLog ? kDataOffset : kDmaBytes;
+  if (nopLog) {
+    appendNopLog (nopLog, "XNU NOP: allocating two owned DMA pages below 3 GiB\n");
+    gHost.dma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask (kernel_task, options, required, 0xbffff000ULL);
+    if (!gHost.dma) {
+      *why = "DMA below 3 GiB";
+      return false;
+    }
+  }
+  if (!gHost.dma) {
+    if (nopLog) appendNopLog (nopLog, "XNU NOP: low DMA unavailable; trying unrestricted DMA\n");
+    gHost.dma = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, options, required, 4096);
+  }
   gHost.lock = IOLockAlloc ();
   if (!gHost.dma || !gHost.lock) {
-    *why = "dma buffer";
+    *why = !gHost.dma ? "dma buffer" : "dma lock";
     return false;
   }
   gHost.virt = static_cast<uint8_t *> (gHost.dma->getBytesNoCopy ());
@@ -918,17 +1139,76 @@ static bool hostBringUp (const char **why)
   gHost.phys = gHost.dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
   gRootDiagnostic.dma = gHost.phys;
   gRootDiagnostic.contiguous = contiguous;
-  if (!gHost.virt || !gHost.phys || (gHost.phys & 4095) || contiguous < kDmaBytes ||
-      (!(read32 (gHost.hc, 0) & 0x01000000) && gHost.phys + kDmaBytes > 0x100000000ULL)) {
+  if (!gHost.virt || !gHost.phys || (gHost.phys & 4095) || contiguous < required ||
+      (!(read32 (gHost.hc, 0) & 0x01000000) && gHost.phys > 0x100000000ULL - required)) {
     *why = "DMA address/contiguity";
     return false;
   }
-  bzero (gHost.virt, kDmaBytes);
-  cacheCivac (gHost.virt, kDmaBytes);
-  uint32_t report[3] = { 0, 0, 0 };
+  bzero (gHost.virt, required);
+  cacheCivac (gHost.virt, required);
   gRootDiagnostic.stage = "SMMU and request list";
+  if (nopLog) {
+    appendNopLog (nopLog, "XNU NOP: using owned DMA; routing apps-smmu\n");
+    char list[104];
+    snprintf (list, sizeof (list), "XNU NOP: firmware UTRLBA=%08x:%08x IE=%08x IACR=%08x\n",
+              read32 (gHost.hc, 0x54), read32 (gHost.hc, 0x50),
+              read32 (gHost.hc, 0x24), read32 (gHost.hc, 0x4c));
+    appendNopLog (nopLog, list);
+    appendNopLog (nopLog, "XNU NOP: stopping firmware queue\n");
+    if (!hostStopQueue (why)) return false;
+    gHost.smmu = mapPhys (0x15000000ULL, 0x1000, gHost.smmuMap);
+    if (!gHost.smmu) {
+      *why = "apps-smmu map";
+      return false;
+    }
+    appendNopLog (nopLog, "XNU NOP: SMMU fault-state sample captured\n");
+    // The stock DTB gives ufshc no iommus, so its DMA is not an apps-SMMU stream.
+    // Re-run the standard HCE reset transition instead of trusting firmware's HCE=1.
+    appendNopLog (nopLog, "XNU NOP: resetting host controller HCE\n");
+    hostWrite (0x34, 0);
+    if (!hostWaitRegister (0x34, 1, 0)) {
+      appendNopLog (nopLog, "XNU NOP: HCE did not clear\n");
+      *why = "HCE disable";
+      return false;
+    }
+    IODelay (1000);
+    hostWrite (0x34, 1);
+    if (!hostWaitRegister (0x34, 1, 1)) {
+      appendNopLog (nopLog, "XNU NOP: HCE did not re-enable\n");
+      *why = "HCE enable";
+      return false;
+    }
+    uint32_t uicResult = 0;
+    appendNopLog (nopLog, "XNU NOP: issuing DME_LINK_STARTUP\n");
+    if (!hostLinkStartup (&uicResult)) {
+      char error[96];
+      snprintf (error, sizeof (error), "XNU NOP: DME_LINK_STARTUP failed result=%02x HCS=%08x IS=%08x\n",
+                uicResult, read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x20));
+      appendNopLog (nopLog, error);
+      *why = "DME_LINK_STARTUP";
+      return false;
+    }
+    {
+      char state[96];
+      snprintf (state, sizeof (state), "XNU NOP: HCE=%08x HCS=%08x IS=%08x UIC=%02x\n",
+                read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x20), uicResult);
+      appendNopLog (nopLog, state);
+    }
+    appendNopLog (nopLog, "XNU NOP: starting XNU queue\n");
+    if (!hostStartQueue (why)) return false;
+    appendNopLog (nopLog, "XNU NOP: enabling UTRCS interrupt\n");
+    hostWrite (0x24, read32 (gHost.hc, 0x24) | 1);
+    probeHostNop (nopLog);
+  }
+  if (trace) {
+    char text[144];
+    snprintf (text, sizeof (text), "XNU UFS ROOT: DMA=%llx bytes=%llu; stopping firmware queue\n",
+              gHost.phys, static_cast<uint64_t> (contiguous));
+    rootProbeLog (text);
+  }
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes);
+  uint32_t report[3] = { 0, 0, 0 };
+  smmuBypassStream (0xe0, gHost.smmuMap, report, gHost.phys, kDmaBytes);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
@@ -940,12 +1220,14 @@ static bool hostBringUp (const char **why)
   }
   if (!hostStartQueue (why)) return false;
   gRootDiagnostic.stage = "NOP OUT";
+  if (trace) rootProbeLog ("XNU UFS ROOT: submitting one NOP OUT\n");
   // NOP OUT proves the transport before touching the SCSI layer.
   if (hostNop () != kIOReturnSuccess) {
     gHost.ready = false;
     *why = "NOP OUT";
     return false;
   }
+  if (trace) rootProbeLog ("XNU UFS ROOT: validated NOP IN\n");
   uint32_t power = 0;
   gRootDiagnostic.stage = "power mode query";
   if (hostQueryRead (0x03, 0x02, &power) != kIOReturnSuccess) {
@@ -1215,6 +1497,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   uint8_t *bounce = nullptr;
   IOLock *windowLock = nullptr;
   bool online = false;
+  uint32_t tracedReads = 0;
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   struct vr_view verified = {};
   vm_offset_t verifiedStorage = 0;
@@ -1289,6 +1572,7 @@ static void rootDiagnosticFailure (const char *reason)
 #if !NATIVE_UFS_STAGE_READONLY
   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
 #endif
+  rootProbeLog (gRootDiagnosticText);
   panic ("%s", gRootDiagnosticText);
 }
 
@@ -1470,6 +1754,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
   if (!online) {
     return kIOReturnNotReady;
   }
+  bool trace = gRootDiagnosticEnabled && !strcmp (label, "OS") &&
+               __atomic_fetch_add (&tracedReads, 1, __ATOMIC_RELAXED) < 8;
+  char text[128];
+  if (trace) {
+    snprintf (text, sizeof (text), "XNU UFS ROOT: OS read block=%llx count=%llx\n", block, count);
+    rootProbeLog (text);
+  }
   struct Operations {
     IOLock *mutex;
     IOMemoryDescriptor *buffer;
@@ -1480,9 +1771,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
     void unlock () { IOLockUnlock (mutex); }
     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-      // timerTicks/native_ufs_read_ticks are declared inside the verified-block block below; the
-      // read timing is diagnostic and only meaningful with verification compiled in (upstream
-      // builds always define NATIVE_VERIFIED_BLOCK, this port does not).
       uint64_t t0 = timerTicks ();
       IOReturn r = hostRead4k (0, lba, blocks, out);
       __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
@@ -1503,7 +1791,9 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
         return kIOReturnNotPrivileged;
       }
       __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
+#if !defined(XNU_BOOT_PROGRESS) || XNU_BOOT_PROGRESS
       if (boot_progress_poll) boot_progress_poll ();
+#endif
 #else
       (void) index; (void) data; (void) length;
 #endif
@@ -1522,6 +1812,11 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
   UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
   IOReturn result = outcome.status;
   uint64_t done = outcome.done;
+  if (trace) {
+    snprintf (text, sizeof (text), "XNU UFS ROOT: OS read block=%llx result=%08x transferred=%llu\n",
+              block, static_cast<uint32_t> (result), done);
+    rootProbeLog (text);
+  }
   if (result != kIOReturnSuccess) {
     __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
     gRootDiagnostic.result = static_cast<uint32_t> (result);
@@ -1633,6 +1928,11 @@ static void publishThread (void *, wait_result_t)
       if (!device->start (gPendingProvider)) return false;
       native_ufs_blocks_published = native_ufs_blocks_published + 1;
       IOLog ("NativeUfs: published %s\n", device->windowLabel ());
+      if (gRootDiagnosticEnabled) {
+        char text[88];
+        snprintf (text, sizeof (text), "XNU UFS ROOT: published %s\n", device->windowLabel ());
+        rootProbeLog (text);
+      }
       return true;
     }
     bool wait (unsigned index) {
@@ -1649,6 +1949,11 @@ static void publishThread (void *, wait_result_t)
         IOSleep (100);
       }
       IOLog ("NativeUfs: %s volume %s %s\n", device->windowLabel (), uuid, ready ? "ready" : "not ready");
+      if (ready && gRootDiagnosticEnabled) {
+        char text[120];
+        snprintf (text, sizeof (text), "XNU UFS ROOT: APFS %s volume %s ready\n", device->windowLabel (), uuid);
+        rootProbeLog (text);
+      }
       if (!ready) captureMissingMedia (uuid);
       return ready;
     }
@@ -1745,6 +2050,23 @@ static void mediaReportThread (void *, wait_result_t)
   panic ("%s", gMediaReport);
 }
 
+[[noreturn]] static void finishRootProbe (const char *text)
+{
+  rootProbeLog (text);
+  if (boot_reset_bootloader) {
+    char why[64];
+    boot_reset_bootloader (why, sizeof (why));
+  }
+  panic ("%s", text);
+}
+
+static void rootResetThread (void *argument, wait_result_t)
+{
+  unsigned seconds = static_cast<unsigned> (reinterpret_cast<uintptr_t> (argument));
+  IOSleep (seconds * 1000);
+  finishRootProbe ("XNU UFS ROOT: reset deadline reached\n");
+}
+
 bool NativeUfs::start (IOService *provider)
 {
   unsigned probe = 0, rootMode = 0;
@@ -1758,7 +2080,7 @@ bool NativeUfs::start (IOService *provider)
   }
   unsigned diagnostic = 0;
   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
-  gRootDiagnosticEnabled = diagnostic == 1;
+  gRootDiagnosticEnabled = diagnostic == 1 || probe == 15 || probe == 17;
   if (probe == 2) {
     inspect ();
   }
@@ -1771,25 +2093,78 @@ bool NativeUfs::start (IOService *provider)
   if (probe == 6) {
     dumpFirmwareList ();
   }
-  if ((probe >= 3 && probe <= 5) || probe == 9) {
+  if ((probe >= 3 && probe <= 5) || probe == 9 || probe == 17) {
+    // One ring channel for every adopt probe: written before any USB traffic and
+    // read back by the stock ramoops reader, so a hang cannot hide the last step.
+    uintptr_t log = mapPhys (0xb0000000ULL, 0x200000, gProbeLogMap);
+    if (log && read32 (log, 0) == 0x43474244) {
+      gProbeLog = log;
+      // Probe 17 keeps the ring only (its USB console has gone silent before); the
+      // read-only surveys stream over USB and still write the ring.
+      gRingOnlyLog = probe == 17;
+      char line[64];
+      snprintf (line, sizeof (line), "\nXNU UFS PROBE: entered probe %u\n", probe);
+      appendNopLog (log, line);
+    }
     adoptAndRead (probe);
+    if (gProbeLog) appendNopLog (gProbeLog, "XNU UFS PROBE: adoptAndRead returned\n");
+  }
+  if (probe == 15 || probe == 16) {
+    OSSharedPtr<IOMemoryMap> logMap;
+    uintptr_t log = mapPhys (0xb0000000ULL, 0x200000, logMap);
+    if (!log || read32 (log, 0) != 0x43474244) {
+      panic ("NATIVE_UFS NOP: firmware console ring unavailable");
+    }
+    appendNopLog (log, probe == 15 ? "\nXNU NOP: entered probe\n" : "\nXNU UFS LIST: entered probe\n");
+    if (!waitForUsbMarker ()) {
+      appendNopLog (log, "XNU NOP: USB READY marker was not received; refusing submission\n");
+      panic ("NATIVE_UFS NOP: USB READY marker was not received");
+    }
+    if (probe == 16) probeFirmwareList (log);
+    const char *why = "unexpected return";
+    hostBringUp (&why, log);
+    char text[192];
+    snprintf (text, sizeof (text), "NATIVE_UFS NOP: queue not submitted: %s\n"
+           "hcs=%08x hce=%08x db=%08x is=%08x\n",
+           why, gRootDiagnostic.hcs, gRootDiagnostic.hce, gRootDiagnostic.doorbell, gRootDiagnostic.interrupt);
+    appendNopLog (log, text);
+    panic ("%s", text);
+  }
+  if (probe == 10 || (rootMode && !probe)) {
+    unsigned resetSeconds = 0;
+    PE_parse_boot_argn ("native-ufs-root-reset", &resetSeconds, sizeof (resetSeconds));
+    if (resetSeconds && resetSeconds <= 3600) {
+      thread_t thread = nullptr;
+      if (kernel_thread_start (rootResetThread,
+                               reinterpret_cast<void *> (static_cast<uintptr_t> (resetSeconds)),
+                               &thread) != KERN_SUCCESS) {
+        finishRootProbe ("XNU UFS ROOT: cannot start reset timer\n");
+      }
+      thread_deallocate (thread);
+    }
   }
   if (probe == 10) {
-    // Read-only check before anything is flashed: LUN 0 GPT -> "userdata" -> its first block.
+    char text[240];
     const char *why = "";
-    if (!hostBringUp (&why)) {
-      panic ("NATIVE_UFS root check: bring-up failed: %s", why);
+    if (!hostBringUp (&why, 0, true)) {
+      snprintf (text, sizeof (text), "NATIVE_UFS root check: bring-up failed: %s ocs=%x rsp=%08x proto=%u db=%08x is=%08x\n",
+                why, gRootDiagnostic.ocs, gRootDiagnostic.response, gRootDiagnostic.protocol,
+                gRootDiagnostic.doorbell, gRootDiagnostic.interrupt);
+      finishRootProbe (text);
     }
+    rootProbeLog ("XNU UFS ROOT: reading GPT and SHNGROOT\n");
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
     if (!layout || !findRootLayout (layout, &why)) {
-      panic ("NATIVE_UFS root check: %s", why);
+      snprintf (text, sizeof (text), "NATIVE_UFS root check: %s\n", layout ? why : "layout allocation failed");
+      finishRootProbe (text);
     }
-    panic ("NATIVE_UFS root check\n"
+    snprintf (text, sizeof (text), "NATIVE_UFS root check\n"
            "userdata first=%llx last=%llx\n"
            "block0 magic %08x %08x ext4magic=%04x ext4blocks=%u\n"
-           "manifest status=%u windows=%u",
+           "manifest status=%u windows=%u\n",
            layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
            layout->ext4Magic, layout->ext4Blocks, layout->manifestStatus, layout->windows);
+    finishRootProbe (text);
   }
   if (probe == 11) {
     // After the root image is flashed: manifest, then each window's own GPT (sector 1 of the
@@ -1859,6 +2234,12 @@ bool NativeUfs::start (IOService *provider)
     return true;
   }
   if (rootMode && !probe) {
+    uintptr_t log = mapPhys (0xb0000000ULL, 0x200000, gProbeLogMap);
+    if (log && read32 (log, 0) == 0x43474244) {
+      gProbeLog = log;
+      gRingOnlyLog = false;
+    }
+    if (gRootDiagnosticEnabled) rootProbeLog ("XNU UFS ROOT: starting root publisher\n");
     return startRoot (provider);
   }
   return false;
@@ -1873,7 +2254,7 @@ bool NativeUfs::startRoot (IOService *provider)
 #else
   const char *why = "";
   native_ufs_root_step = 1;
-  if (!hostBringUp (&why)) {
+  if (!hostBringUp (&why, 0, gRootDiagnosticEnabled)) {
     rootDiagnosticFailure (why);
     IOLog ("NativeUfs: root bring-up failed: %s\n", why);
     return false;

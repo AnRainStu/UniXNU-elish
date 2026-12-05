@@ -37,8 +37,8 @@ struct ctx {
   u32 rstart, rsize;
 };
 
-#ifndef ML_IO_MAP_WCOMB
-#define ML_IO_MAP_WCOMB 0UL
+#ifndef ML_STATIC_PTOVIRT
+#define ML_STATIC_PTOVIRT 0UL
 #endif
 #ifndef PANIC_RESET_SECS
 #define PANIC_RESET_SECS 0
@@ -51,6 +51,9 @@ struct ctx {
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
+#ifndef PANIC_REPORT
+#define PANIC_REPORT 0UL
+#endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
 __attribute__((noreturn)) static void park (void)
@@ -58,6 +61,34 @@ __attribute__((noreturn)) static void park (void)
   for (;;) {
     __asm__ volatile ("wfe");
   }
+}
+
+__attribute__((noreturn)) static void reset_or_park (void)
+{
+#if PANIC_RESET_SECS > 0
+  u64 freq, start, now;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (start));
+  do {
+    /* DAIF is masked. WFE can park forever instead of checking the deadline. */
+    __asm__ volatile ("yield\n\tmrs %0, cntvct_el0" : "=r" (now));
+  } while (now - start < freq * (u64)PANIC_RESET_SECS);
+  __asm__ volatile ("movz w0, #0x0009\n\tmovk w0, #0x8400, lsl #16\n\t"
+                    "mov x1, xzr\n\tmov x2, xzr\n\tmov x3, xzr\n\tdsb sy\n\tsmc #0"
+                    ::: "x0", "x1", "x2", "x3", "memory");
+#endif
+  park ();
+}
+
+/* A warm reset keeps DRAM but loses caches, so clean the ramoops lines to the
+ * point of coherency before resetting. */
+static void flush_to_ram (volatile u8 *p, u32 n)
+{
+  u64 at = (u64)p & ~63UL, end = (u64)p + n;
+  for (; at < end; at += 64) {
+    __asm__ volatile ("dc civac, %0" :: "r" (at) : "memory");
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
 }
 
 static void put (struct ctx *g, u8 c)
@@ -94,6 +125,7 @@ static void put (struct ctx *g, u8 c)
   if (c < 32 || c > 126) {
     return;
   }
+  if (!g->base) return;
   if (g->x + cell > g->w) {
     g->x = 0;
     g->y += line;
@@ -247,12 +279,17 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   u32 row, col;
 
   __asm__ volatile ("msr daifset, #15");
+  if (PANIC_REPORT && PANIC_TEXT && fmt && *(volatile u8 *)PANIC_TEXT == 0) {
+    struct ctx usb = { .log = (u8 *)PANIC_TEXT };
+    format (&usb, fmt, args);
+    ((void (*)(const char *, u64))PANIC_REPORT) ((const char *)usb.log, usb.logn);
+  }
   g.base = (u8 *)v->v_baseaddr;
   g.rb   = v->v_rowbytes;
   g.w    = v->v_width;
   g.h    = v->v_height;
   if (g.base == 0 || v->v_depth != 32 || fmt == 0) {
-    park ();
+    reset_or_park ();
   }
 
   /* First panic wins: a marker in the last row's first two pixels means a panic already drew
@@ -268,9 +305,9 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.ramoops = 0;
   g.rstart = 0;
   g.rsize = 0;
-  if (ML_IO_MAP_WCOMB) {
-    typedef void *(*map_fn) (u64, u64);
-    volatile u8 *p = (volatile u8 *)((map_fn)ML_IO_MAP_WCOMB) (RAMOOPS_BASE, RAMOOPS_SIZE);
+  if (ML_STATIC_PTOVIRT) {
+    typedef u64 (*ptovirt_fn) (u64);
+    volatile u8 *p = (volatile u8 *)((ptovirt_fn)ML_STATIC_PTOVIRT) (RAMOOPS_BASE);
     if (p) {
       u32 start = *(volatile u32 *)(p + 4), size = *(volatile u32 *)(p + 8);
       if (*(volatile u32 *)p != RAMOOPS_SIG || start >= RAMOOPS_DATA || size > RAMOOPS_DATA) {
@@ -324,24 +361,11 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
   mark[0] = 0xC0FFEE11u;
   mark[1] = 0x5CEEDA7Au;
-  __asm__ volatile ("dsb sy");
-#if PANIC_RESET_SECS > 0
-  {
-    u64 freq, start, now;
-    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-    __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
-    do {
-      __asm__ volatile ("wfe");
-      __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
-    } while (now - start < freq * (u64)PANIC_RESET_SECS);
-    /* PSCI SYSTEM_RESET: the firmware prepared the PON for warm resets, so the
-     * ramoops text above survives into fastboot and the stock-kernel reader. */
-    __asm__ volatile ("movz w0, #0x0009\n\tmovk w0, #0x8400, lsl #16\n\t"
-                      "mov x1, xzr\n\tmov x2, xzr\n\tmov x3, xzr\n\tsmc #0"
-                      ::: "x0", "x1", "x2", "x3", "memory");
+  if (g.ramoops) {
+    flush_to_ram (g.ramoops, RAMOOPS_SIZE);
   }
-#endif
-  park ();
+  __asm__ volatile ("dsb sy");
+  reset_or_park ();
 }
 
 /* Entry from panic(): keep the stack pointer, which addresses the variadic arguments. */

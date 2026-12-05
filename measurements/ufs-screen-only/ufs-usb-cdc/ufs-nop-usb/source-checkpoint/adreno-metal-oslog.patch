@@ -1,0 +1,66 @@
+diff --git a/NativeOsLogExport.mm b/NativeOsLogExport.mm
+index 031d6cd..8909179 100644
+--- a/NativeOsLogExport.mm
++++ b/NativeOsLogExport.mm
+@@ -4,6 +4,7 @@
+ // so the host gets every process's os_log lines (PosterBoard, WidgetRenderer, wifid, ...) without a second export channel.
+ // Each pass rewrites the file through a temporary name; one daemon instance writes (the job runs under several labels).
+ #import <Foundation/Foundation.h>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <objc/message.h>
+ #include <sys/file.h>
+@@ -31,19 +32,30 @@ const char *levelName(NSInteger level) {
+ }
+ 
+ // One pass: every log entry since the latest boot, "seconds pid process subsystem:category level message".
+-void writePass(unsigned pass) {
++void writePass(const char *outputDirectory, unsigned pass) {
+     @autoreleasepool {
+-        const std::string directory = kDirectory, temporary = directory + "/.oslog.txt.gz", final = directory + "/oslog.txt.gz";
++        const std::string directory = outputDirectory, temporary = directory + "/.oslog.txt.gz", final = directory + "/oslog.txt.gz";
+         gzFile out = gzopen(temporary.c_str(), "wb6");
+         if (!out) return;
+         gzprintf(out, "# sheng oslog pass %u\n", pass);
+         Class storeClass = NSClassFromString(@"OSLogStore");
++        const char *loadError = nullptr;
++        if (!storeClass) {
++            static void *oslog = nullptr;
++            if (!oslog) oslog = dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_LAZY | RTLD_LOCAL);
++            if (oslog) {
++                storeClass = (__bridge Class)dlsym(oslog, "OBJC_CLASS_$_OSLogStore");
++                if (!storeClass) storeClass = NSClassFromString(@"OSLogStore");
++            }
++            if (!storeClass) loadError = dlerror();
++        }
+         NSError *error = nil;
+         // OSLogStoreSystem (0) is unavailable in the iOS SDK headers; the class answers it at run time with the logging entitlements.
+         id store = storeClass ? ((id (*)(Class, SEL, NSInteger, NSError **))objc_msgSend)(storeClass, @selector(storeWithScope:error:), 0, &error)
+                               : nil;
+         if (!store) {
+-            gzprintf(out, "# no store: %s\n", (error ? error.description : @"OSLogStore missing").UTF8String);
++            gzprintf(out, "# no store: %s\n", error ? error.description.UTF8String :
++                loadError ? loadError : @"OSLogStore missing".UTF8String);
+         } else {
+             id position = ((id (*)(id, SEL, NSTimeInterval))objc_msgSend)(store, @selector(positionWithTimeIntervalSinceLatestBoot:), 0);
+             id entries = ((id (*)(id, SEL, NSUInteger, id, id, NSError **))objc_msgSend)(
+@@ -82,6 +94,10 @@ void writePass(unsigned pass) {
+ 
+ }  // namespace
+ 
++extern "C" void nativeOsLogWritePass(const char *directory, unsigned pass) {
++    writePass(directory, pass);
++}
++
+ // Runs the passes (blocks for kPasses * kPeriodSeconds); returns at once if another instance holds the lock or the cache directory is absent.
+ extern "C" void nativeOsLogExport() {
+     const int lock = open(kLock, O_CREAT | O_RDWR, 0600);
+@@ -89,7 +105,7 @@ extern "C" void nativeOsLogExport() {
+     for (unsigned pass = 1; pass <= kPasses; ++pass) {
+         mkdir(kDirectory, 0755);
+         struct stat st = {};
+-        if (stat(kDirectory, &st) == 0 && S_ISDIR(st.st_mode)) writePass(pass);
++        if (stat(kDirectory, &st) == 0 && S_ISDIR(st.st_mode)) writePass(kDirectory, pass);
+         sleep(kPeriodSeconds);
+     }
+ }

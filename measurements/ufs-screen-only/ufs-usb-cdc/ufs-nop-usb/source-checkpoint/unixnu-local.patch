@@ -1,0 +1,289 @@
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+index b027a9b..0ba0df4 100644
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -2,33 +2,19 @@
+ """Compile the generic platform expert against the actual source-kernel ABI."""
+ import argparse
+ import json
+-import tomllib
++import os
+ from pathlib import Path
++import struct
+ import subprocess
+-import sys
+-
+-from kernel_target import ARCH, TRIPLE, check_object
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+-catalog = {entry['id']: entry for entry in tomllib.loads((ROOT / 'components.toml').read_text())['component']
+-           if entry['kind'] == 'driver' and any(name.endswith('.cpp') for name in entry.get('source_files', []))}
+-aliases = {entry.get('legacy_name', identifier): identifier for identifier, entry in catalog.items()}
+-auxiliary = ['NativeLegacyDisplay', 'NativeGOPPresenter', 'NativeOfflineGPU', 'NativeOfflineAccelerator', 'NativeIOGPUProviderProbe']
+-parser.add_argument('component', choices=sorted(set(catalog) | set(aliases) | set(auxiliary)))
++parser.add_argument('component', choices=['ArmVirtPlatform', 'ArmDTPlatform', 'ArmCpu', 'NativeAES', 'NativeVirtioBlock', 'NativeRamBlock', 'NativeMobileDisplay', 'NativeVirtioConsole', 'NativeLegacyDisplay', 'NativeGOPPresenter', 'NativeOfflineGPU', 'NativeOfflineAccelerator', 'NativeIOGPUProviderProbe', 'NativeUfs', 'NativeHidInput', 'NativeKeyStoreEvents', 'NativeAdreno'])
+ parser.add_argument('--negative-aes-kat', action='store_true', help='Isolated own-source wrong-answer refusal control; never changes original inputs')
+ parser.add_argument('--verified-root', action='store_true', help='Authenticate all actual disk reads against an independently signed immutable policy')
+ parser.add_argument('--verified-root-bundle', action='store_true', help='Select exactly one capacity-matching policy per device, then independently authenticate it')
+ parser.add_argument('--negative-verified-block', action='store_true', help='Negative own-buffer control: corrupt only the completed DMA snapshot')
+ args = parser.parse_args()
+-identifier = aliases.get(args.component, args.component)
+-if identifier == 'ShengUfs' and ARCH == 'arm64e':
+-    if any((args.negative_aes_kat, args.verified_root, args.verified_root_bundle, args.negative_verified_block)):
+-        parser.error('The source UFS runtime always uses the authenticated policy bundle of the OS profile')
+-    raise SystemExit(subprocess.call([sys.executable, ROOT / 'scripts/build-sheng-source-storage.py', '--tree', ROOT]))
+-metadata = catalog.get(identifier, {})
+-runtime = metadata.get('legacy_name', identifier)
+-args.component = runtime
+ if args.verified_root_bundle and not args.verified_root:
+     parser.error('A policy bundle requires verified block mode')
+ if args.verified_root_bundle and args.negative_verified_block:
+@@ -40,24 +26,22 @@ if args.negative_verified_block and not args.verified_root:
+ component = args.component
+ recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+ record = json.loads(recipe.read_text().strip().rstrip(','))
+-directory = 'GopFramebuffer' if runtime in ('NativeLegacyDisplay', 'NativeGOPPresenter') else 'AdrenoMetal' if runtime in ('NativeOfflineGPU', 'NativeOfflineAccelerator', 'NativeIOGPUProviderProbe') else identifier
+-filename = next((name for name in metadata.get('source_files', []) if name.endswith('.cpp')), runtime + '.cpp')
+-source = ROOT / 'drivers' / directory / filename
+-outputs = metadata.get('outputs', [])
+-archive_output = next((path for path in outputs if path.endswith('.a')), None)
+-aux_dirs = {'NativeLegacyDisplay':'native-legacy-display', 'NativeGOPPresenter':'native-gop-presenter',
+-            'NativeOfflineGPU':'native-offline-gpu', 'NativeOfflineAccelerator':'native-offline-accelerator',
+-            'NativeIOGPUProviderProbe':'native-original-provider'}
+-out = ROOT / Path(archive_output or outputs[0]).parent if outputs else ROOT / 'build' / aux_dirs[runtime]
++device = Path(os.environ.get('UNIXNU_DEVICE', str(ROOT)))
++source = (device / 'drivers' / 'ShengUfs' / 'NativeUfs.cpp' if component == 'NativeUfs' else
++          ROOT / 'drivers' / ('NativeMobileDisplay' if component in ('NativeLegacyDisplay','NativeGOPPresenter') else 'NativeMetal' if component in ('NativeOfflineGPU','NativeOfflineAccelerator','NativeIOGPUProviderProbe') else component) / {'NativeAdreno':'NativeAdrenoService.cpp'}.get(component, component + '.cpp'))
++out = ROOT / 'build' / {'ArmVirtPlatform': 'armvirt-platform', 'ArmDTPlatform': 'armdt-platform', 'ArmCpu': 'armcpu', 'NativeAES': 'software-aes',
++                        'NativeVirtioBlock': 'native-virtio-block', 'NativeRamBlock': 'native-ram-block',
++                        'NativeMobileDisplay': 'native-mobile-display', 'NativeVirtioConsole': 'native-virtio-console',
++        'NativeLegacyDisplay': 'native-legacy-display', 'NativeGOPPresenter': 'native-gop-presenter', 'NativeOfflineGPU':'native-offline-gpu','NativeOfflineAccelerator':'native-offline-accelerator','NativeIOGPUProviderProbe':'native-original-provider', 'NativeUfs':'sheng-ufs', 'NativeHidInput':'native-hid-input', 'NativeKeyStoreEvents':'native-keystore-events', 'NativeAdreno':'native-adreno'}[component]
+ if args.verified_root:
+-    out = ROOT / ('build/virtio-mmio-block-verified-fault' if args.negative_verified_block else 'build/virtio-mmio-block-verified')
++    out = ROOT / ('build/native-virtio-block-verified-fault' if args.negative_verified_block else 'build/native-virtio-block-verified')
+     if args.verified_root_bundle:
+-        out = ROOT / 'build/virtio-mmio-block-verified-bundle'
++        out = ROOT / 'build/native-virtio-block-verified-bundle'
+ out.mkdir(parents=True, exist_ok=True)
+ if args.negative_aes_kat:
+     if component != 'NativeAES':
+         parser.error('The own-source KAT control requires NativeAES')
+-    out = ROOT / 'build/software-aes-kat-negative'
++    out = ROOT / 'build/native-aes-kat-negative'
+     out.mkdir(parents=True, exist_ok=True)
+     text = source.read_text()
+     marker = '0x76,0x49,0xab,0xac'
+@@ -94,23 +78,41 @@ if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
+     if args.verified_root_bundle:
+         command += ['-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
+ if component == 'NativeUfs':
+-    command += ['-I', str(ROOT / 'kits/VerifiedRoot/include'), '-I', str(ROOT / 'drivers/VirtioMmioBlock'),
+-                '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-mgeneral-regs-only']
++    # Stage 1: read-only register probe. The root publication path is compiled out, so the
++    # IOStorageFamily link stubs are never executed; they exist only so the archive links.
++    virtio = ROOT / 'drivers/VirtioMmioBlock'
++    if not virtio.is_dir():
++        virtio = ROOT / 'drivers/NativeVirtioBlock'
++    command += ['-I', str(ROOT / 'kits/VerifiedRoot/include'), '-I', str(virtio),
++                '-DNATIVE_UFS_STAGE_READONLY=1', '-mgeneral-regs-only']
+ if component=='NativeOfflineGPU':
+-    command += ['-I',str(ROOT/'drivers/VirtioMmioConsole')]
++    command += ['-I',str(ROOT/'drivers/NativeVirtioConsole')]
+ if component in ('NativeLegacyDisplay','NativeHidInput'):
+     command += ['-I', str(out)]
+ if component == 'NativeAdreno':
+     command += ['-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(ROOT / 'kits/AdrenoPM4'),
+-                '-I', str(ROOT / 'kits/sheng'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/AdrenoFirmware'),
+-                '-I', str(ROOT / 'build/sheng-gmu'), '-I', str(ROOT / 'build/adreno740/include')]
++                '-I', str(ROOT / 'kits/sheng'), '-I', str(ROOT / 'kits/AdrenoFirmware'),
++                '-I', str(ROOT / 'build/sheng-gmu')]
+ (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
+ result = subprocess.run(command, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+ (out / 'compile.log').write_text(result.stdout)
+ if result.returncode:
+     raise SystemExit(result.stdout[-3500:])
+-check_object(destination.read_bytes(), component)
+-archive = out / ('lib' + identifier + '.a')
++data = destination.read_bytes()
++magic, cpu, subtype, kind, count, size = struct.unpack_from('<6I', data)
++if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0, 1):
++    raise SystemExit('Unexpected platform object architecture')
++offset = 32
++deployment = None
++for _ in range(count):
++    cmd, length = struct.unpack_from('<II', data, offset)
++    if cmd == 0x32:
++        deployment = struct.unpack_from('<II', data, offset + 8)
++    offset += length
++if deployment != (2, 0x110000):
++    raise SystemExit(f'Unexpected platform deployment {deployment}')
++archive = out / ('libSoftwareAES.a' if component == 'NativeAES' else
++                 'libShengUfs.a' if component == 'NativeUfs' else 'lib' + component + '.a')
+ archive.unlink(missing_ok=True)
+ subprocess.run(['xcrun', 'ar', 'rcs', archive, destination], check=True)
+-print(f'{identifier}: -Werror build and {TRIPLE} object audit passed')
++print(f'{component}: -Werror build and actual ARM64/iOS 17 object audit passed')
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..8a2c158 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -49,7 +49,7 @@ if [ -z "${UNIXNU_PATCH_LIST:-}" ]; then
+ # Remove them first so earlier independent patches retain their idempotent checks.
+ # The same holds for the boot-time GPU addon mount and the staged system apps copy (zzy), which edit the owner Data mount function
+ # inside the systemos patch. Reverse newest first; the loop below re-applies them in name order.
+-for LATE_PATCH in "$ROOT/patches/xnu/zzz-boot-progress.patch" "$ROOT/patches/xnu/zzyb-native-cryptex-os-view.patch" \
++for LATE_PATCH in "$ROOT/patches/xnu/zzzz-elish-owner-trace.patch" "$ROOT/patches/xnu/zzz-boot-progress.patch" "$ROOT/patches/xnu/zzyb-native-cryptex-os-view.patch" \
+     "$ROOT/patches/xnu/zzy-staged-system-apps.patch" "$ROOT/patches/xnu/zzy-native-gpu-addon-mount.patch" \
+     "$ROOT/patches/xnu/zzyc-owner-skip-launch-constraints.patch"; do
+   if git -C .cache/xnu-work apply --reverse --check "$LATE_PATCH" >/dev/null 2>&1; then
+@@ -832,6 +832,18 @@ if not stamp.exists() or stamp.read_text() != identity:
+     stamp.write_text(identity)
+ PY
+ EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
++# elish diagnostics: route the owner root/exec checkpoints to the CDC transport.
++ELISH_OWNER_TRACE=${XNU_ELISH_OWNER_TRACE:-0}
++if [ "$ELISH_OWNER_TRACE" = 1 ]; then
++  EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_ELISH_OWNER_TRACE=1"
++fi
++ELISH_TRACE_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.elish-owner-trace
++if [ "$(cat "$ELISH_TRACE_STAMP" 2>/dev/null || echo 0)" != "$ELISH_OWNER_TRACE" ]; then
++  # make does not track a changed CFLAGS_EXTRA, so drop the two traced objects.
++  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o" \
++        "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
++  printf '%s\n' "$ELISH_OWNER_TRACE" > "$ELISH_TRACE_STAMP"
++fi
+ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
+   MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
+diff --git a/scripts/unixnu/payload.py b/scripts/unixnu/payload.py
+index 1f76eb2..d6a5809 100644
+--- a/scripts/unixnu/payload.py
++++ b/scripts/unixnu/payload.py
+@@ -194,6 +194,8 @@ def build(ctx, kernel=None):
+         probe = (['--reset-delay', str(int(spec['entry_probe_reset_delay']))]
+                  if spec.get('entry_probe_reset_delay') else ['--no-reset'])
+         screen = ['--panic-screen'] if spec.get('panic_screen') else []
++        if spec.get('panic_reset'):
++            screen += ['--panic-reset', str(int(spec['panic_reset']))]
+         if spec.get('entry_probe_reset_delay') and spec.get('entry_probe_reset_after'):
+             # Stage 4 in place of stage 3: reset after the Nth call to SYMBOL in FUNCTION.
+             probe += ['--reset-after', spec['entry_probe_reset_after'], '--in', spec.get('entry_probe_reset_in', '_arm_init'),
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index 188a2c8..6ab33e7 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -33,8 +33,21 @@ struct ctx {
+   u32 rb, w, h, x, y;
+   u8  *log;   /* kernel buffer that also receives the formatted message (PANIC_TEXT), 0 = none */
+   u32 logn;
++  volatile u8 *ramoops;   /* mapped Android ramoops console zone, 0 = none */
++  u32 rstart, rsize;
+ };
+ 
++#ifndef ML_STATIC_PTOVIRT
++#define ML_STATIC_PTOVIRT 0UL
++#endif
++#ifndef PANIC_RESET_SECS
++#define PANIC_RESET_SECS 0
++#endif
++#define RAMOOPS_BASE 0xB0000000UL
++#define RAMOOPS_SIZE 0x200000UL
++#define RAMOOPS_SIG  0x43474244u   /* "DBGC" */
++#define RAMOOPS_DATA (RAMOOPS_SIZE - 12)
++
+ #ifndef PANIC_TEXT
+ #define PANIC_TEXT 0UL
+ #endif
+@@ -47,6 +60,17 @@ __attribute__((noreturn)) static void park (void)
+   }
+ }
+ 
++/* A warm reset keeps DRAM but loses caches, so clean the ramoops lines to the
++ * point of coherency before resetting. */
++static void flush_to_ram (volatile u8 *p, u32 n)
++{
++  u64 at = (u64)p & ~63UL, end = (u64)p + n;
++  for (; at < end; at += 64) {
++    __asm__ volatile ("dc civac, %0" :: "r" (at) : "memory");
++  }
++  __asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ static void put (struct ctx *g, u8 c)
+ {
+   const u32 cell = 6 * SCALE, line = 14 * SCALE;
+@@ -57,6 +81,18 @@ static void put (struct ctx *g, u8 c)
+     g->log[g->logn] = 0;
+   }
+ 
++  /* Also leave the text in the Android ramoops console zone, which survives a
++   * warm reset and which the stock kernel exposes as console-ramoops-0. */
++  if (g->ramoops) {
++    g->ramoops[12 + g->rstart] = c;
++    g->rstart = (g->rstart + 1 == RAMOOPS_DATA) ? 0 : g->rstart + 1;
++    if (g->rsize < RAMOOPS_DATA) {
++      g->rsize++;
++    }
++    *(volatile u32 *)(g->ramoops + 4) = g->rstart;
++    *(volatile u32 *)(g->ramoops + 8) = g->rsize;
++  }
++
+   if (c == '\n') {
+     g->x = 0;
+     g->y += line;
+@@ -240,6 +276,27 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+   g.y = g.h / 8;
+   g.log = 0;
+   g.logn = 0;
++  g.ramoops = 0;
++  g.rstart = 0;
++  g.rsize = 0;
++  if (ML_STATIC_PTOVIRT) {
++    typedef u64 (*ptovirt_fn) (u64);
++    volatile u8 *p = (volatile u8 *)((ptovirt_fn)ML_STATIC_PTOVIRT) (RAMOOPS_BASE);
++    if (p) {
++      u32 start = *(volatile u32 *)(p + 4), size = *(volatile u32 *)(p + 8);
++      if (*(volatile u32 *)p != RAMOOPS_SIG || start >= RAMOOPS_DATA || size > RAMOOPS_DATA) {
++        *(volatile u32 *)p = RAMOOPS_SIG;
++        *(volatile u32 *)(p + 4) = 0;
++        *(volatile u32 *)(p + 8) = 0;
++        start = 0;
++        size = 0;
++      }
++      g.ramoops = p;
++      g.rstart = start;
++      g.rsize = size;
++      text (&g, "\nXNU: ");
++    }
++  }
+   for (row = g.y; row < g.h; row++) {
+     for (col = 0; col < g.w; col++) {
+       *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
+@@ -278,7 +335,26 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
+   mark[0] = 0xC0FFEE11u;
+   mark[1] = 0x5CEEDA7Au;
++  if (g.ramoops) {
++    flush_to_ram (g.ramoops, RAMOOPS_SIZE);
++  }
+   __asm__ volatile ("dsb sy");
++#if PANIC_RESET_SECS > 0
++  {
++    u64 freq, start, now;
++    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
++    __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
++    do {
++      __asm__ volatile ("wfe");
++      __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
++    } while (now - start < freq * (u64)PANIC_RESET_SECS);
++    /* PSCI SYSTEM_RESET: the firmware prepared the PON for warm resets, so the
++     * ramoops text above survives into fastboot and the stock-kernel reader. */
++    __asm__ volatile ("movz w0, #0x0009\n\tmovk w0, #0x8400, lsl #16\n\t"
++                      "mov x1, xzr\n\tmov x2, xzr\n\tmov x3, xzr\n\tsmc #0"
++                      ::: "x0", "x1", "x2", "x3", "memory");
++  }
++#endif
+   park ();
+ }
+ 

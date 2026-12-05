@@ -1,0 +1,158 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1,3 +1,4 @@
++#define ELISH_OWNER_PROGRESS_FILE 1
+ #include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2021 Apple Inc. All rights reserved.
+@@ -1071,7 +1072,9 @@
+ 
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
++			boot_progress_stage("Apple root authentication enter");
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++			boot_progress_stage("Apple root authentication returned");
+ 			int owner_authorized = 0;
+ #if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
+ 			{
+@@ -1249,12 +1252,19 @@
+ __attribute__((noinline)) void
+ native_owner_root_accepted_checkpoint(int apple, int owner)
+ {
++# if defined(XNU_ELISH_OWNER_TRACE)
++	boot_progress_stage(owner ? "owner root authentication accepted" : "Apple root authentication accepted");
++# endif
+ 	__asm__ volatile("" : : "r"(apple), "r"(owner) : "memory");
+ }
+ void native_owner_root_checkpoint(int, int, dev_t);
+ __attribute__((noinline)) void
+ native_owner_root_checkpoint(int apple, int owner, dev_t device)
+ {
++# if defined(XNU_ELISH_OWNER_TRACE)
++	extern void elish_owner_root_result(int, int, int, unsigned);
++	elish_owner_root_result(apple, owner, native_owner_root_readonly, (unsigned)device);
++# endif
+ 	__asm__ volatile("" : : "r"(apple), "r"(owner), "r"(device) : "memory");
+ }
+ #endif
+@@ -1788,3 +1798,4 @@
+ 	return 0;
+ }
+ #endif
++
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1,3 +1,4 @@
++#define ELISH_OWNER_PROGRESS_FILE 1
+ #include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+@@ -8131,7 +8132,14 @@
+ 	 */
+ 	set_security_token(p, proc_ucred_unsafe(p));
+ 
++# if defined(XNU_ELISH_OWNER_TRACE)
++	boot_progress_stage(path);
++	error = execve(p, &init_exec_args, retval);
++	boot_progress_stage(error ? "PID 1 execve failed" : "PID 1 execve succeeded");
++	return error;
++# else
+ 	return execve(p, &init_exec_args, retval);
++# endif
+ }
+ 
+ static const char * init_programs[] = {
+@@ -8188,13 +8196,13 @@
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+-	boot_progress_stage("SystemOS mount returned");
++	boot_progress_stage(cache_error ? "SystemOS mount failed" : "SystemOS mounted and authenticated");
+ 	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+-	boot_progress_stage("Data mount returned");
++	boot_progress_stage(data_error ? "Data mount failed" : "Data mounted writable");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+@@ -8220,6 +8228,15 @@
+ #endif
+ 
+ #if DEBUG || DEVELOPMENT
++#if defined(XNU_ELISH_OWNER_TRACE) && defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	unsigned owner_log = 0;
++	if (PE_parse_boot_argn("elish-owner-log", &owner_log, sizeof(owner_log)) && owner_log == 1) {
++		/* The collector spawns its worker and execs the original launchd as PID 1. */
++		error = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/private/var/ngpu/bin/adrenoprobed", init_envp);
++		if (!error) return;
++		boot_progress_stage("owner log init unavailable; starting original launchd");
++	}
++#endif
+ 	/* Check for boot-arg suffix first */
+ 	char launchd_suffix[64];
+ 	if (PE_parse_boot_argn("launchdsuffix", launchd_suffix, sizeof(launchd_suffix))) {
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1,3 +1,4 @@
++#define ELISH_OWNER_PROGRESS_FILE 1
+ #include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2016 Apple Inc. All rights reserved.
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,3 +1,4 @@
++#define ELISH_OWNER_PROGRESS_FILE 1
+ #include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+--- a/osfmk/kern/boot_progress.h
++++ b/osfmk/kern/boot_progress.h
+@@ -22,13 +22,26 @@
+ #define boot_progress_active() 0
+ #define boot_progress_bind(...) ((void)0)
+ static inline void boot_progress_putc(char c) { (void)c; }
++#if defined(ELISH_OWNER_PROGRESS_FILE) && defined(XNU_ELISH_OWNER_TRACE)
++void elish_owner_stage(const char *);
++void elish_owner_exec(int, const char *, const char *);
++void elish_owner_exit(int, const char *, int, unsigned, uint64_t);
++void elish_owner_user_breakpoint(void *, unsigned);
++void elish_owner_user_abort(void *, unsigned, uint64_t);
++#define boot_progress_stage(s) elish_owner_stage(s)
++#define boot_progress_process_stage(pid, name, stage) elish_owner_exec((pid), (name), (stage))
++#define boot_progress_exit(pid, name, rv, ns, code) elish_owner_exit((pid), (name), (rv), (ns), (code))
++#define boot_progress_user_breakpoint(state, esr) elish_owner_user_breakpoint((state), (esr))
++#define boot_progress_user_abort(state, esr, fault) elish_owner_user_abort((state), (esr), (fault))
++#else
+ #define boot_progress_stage(s) ((void)0)
+-#define boot_progress_irq(...) ((void)0)
+-#define boot_progress_poll() ((void)0)
++#define boot_progress_process_stage(...) ((void)0)
++#define boot_progress_exit(...) ((void)0)
+ #define boot_progress_user_breakpoint(...) ((void)0)
+ #define boot_progress_user_abort(...) ((void)0)
++#endif
++#define boot_progress_irq(...) ((void)0)
++#define boot_progress_poll() ((void)0)
+ #define boot_progress_critical_exit(...) ((void)0)
+-#define boot_progress_process_stage(...) ((void)0)
+-#define boot_progress_exit(...) ((void)0)
+ #endif
+ #endif
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -4044,3 +4044,12 @@
+ 	vm_shared_region_unlock();
+ 	return vnode;
+ }
++
++#if defined(XNU_ELISH_OWNER_TRACE)
++/* The per-boot dyld shared-cache slide, for turning an observed user PC back into its image offset. */
++uint32_t
++elish_owner_shared_region_slide(void)
++{
++	return current_task()->task_shared_region_slide;
++}
++#endif

@@ -3,11 +3,15 @@
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 struct HardwareTransferPort {
   uint64_t deadline;
+  bool skipInvalidate = false;
+  volatile uint8_t *ocsBreadcrumb = nullptr;
   uint32_t doorbell () { return read32 (gHost.hc, 0x58); }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
-    cacheInvalidate (gHost.virt, 64);
-    return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;
+    if (!skipInvalidate) cacheInvalidate (gHost.virt, 64);
+    uint32_t ocs = *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;
+    if (ocsBreadcrumb) *ocsBreadcrumb = '1';
+    return ocs;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
   void delay () { IODelay (2); }
@@ -30,18 +34,18 @@ static uint32_t loadBe32 (const uint8_t *at)
 // the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
 // confines it to the persistent store window. Returns the overall command status
 // (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation.
-static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs)
+static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs, uintptr_t nopLog = 0)
 {
   *ocs = 15;
   if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
-  if (read32 (gHost.hc, 0x58) != 0) {
+  if (!nopLog && read32 (gHost.hc, 0x58) != 0) {
     gHost.poisoned = true;
     gHost.ready = false;
     return recordTransport (kIOReturnBusy, *ocs);
   }
-  if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+  if (!nopLog && (read32 (gHost.hc, 0x20) & kUfsFatalStatus)) {
     gHost.poisoned = true;
     gHost.ready = false;
     return recordTransport (kIOReturnIOError, *ocs);
@@ -55,13 +59,17 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   gRootDiagnostic.protocol = 0;
   gRootDiagnostic.residual = 0;
   gRootDiagnostic.sense = 0;
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: UCD metadata read\n");
   uint8_t *utrd = gHost.virt;
   uint64_t ucdPhys = gHost.phys + kUcdOffset;
   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: clearing UTRD\n");
   for (unsigned index = 0; index < 8; index++) {
     words[index] = 0;
   }
-  words[0] = 0x10000000U | (direction << 25);
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: filling UTRD\n");
+  // The probe waits for UTRCS; request an individual completion interrupt.
+  words[0] = 0x10000000U | (direction << 25) | (nopLog ? (1U << 24) : 0U);
   words[2] = 0x0fU;
   words[4] = static_cast<uint32_t> (ucdPhys);
   words[5] = static_cast<uint32_t> (ucdPhys >> 32);
@@ -75,13 +83,27 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
     prd[2] = 0;
     prd[3] = dataBytes - 1;
   }
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: synchronizing descriptors\n");
   cacheCivac (gHost.virt, kDataOffset + dataBytes);
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: descriptors synchronized\n");
   hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence.
+  volatile uint8_t *breadcrumb = nullptr;
+  if (nopLog) {
+    appendNopLog (nopLog, "XNU NOP: doorbell store next\n");
+    breadcrumb = appendNopLog (nopLog, "0 XNU NOP: doorbell before trailing DSB\n");
+  }
   HardwareTransferPort port;
+  port.skipInvalidate = nopLog != 0;
+  if (nopLog) port.ocsBreadcrumb = appendNopLog (nopLog, "0 XNU NOP: poll OCS before read\n");
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &port.deadline);
-  hostWrite (0x58, 1);
+  hostWrite (0x58, 1, breadcrumb);
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: doorbell store returned\n");
   UfsTransferPoll state;
+  // After the HCE/link-startup sequence the standard completion path may read
+  // UTRDBR again; use DB=0 plus OCS rather than relying on an interrupt.
+  state.memoryOnly = nopLog != 0;
   UfsTransferEnd end = pollUfsTransfer (port, state);
+  if (nopLog) appendNopLog (nopLog, "XNU NOP: poll returned\n");
   gRootDiagnostic.polls = state.polls;
   gRootDiagnostic.dbSeen = state.doorbellSeen;
   gRootDiagnostic.isSeen = state.interruptSeen;
@@ -98,17 +120,17 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
 }
 
-static bool hostClearUcd (void)
+static bool hostClearUcd (bool checkController = true)
 {
   if (gHost.poisoned) return false;
   // Check before touching the command/response area, not just before ringing.
-  if (read32 (gHost.hc, 0x58) != 0) {
+  if (checkController && read32 (gHost.hc, 0x58) != 0) {
     gHost.poisoned = true;
     gHost.ready = false;
     recordTransport (kIOReturnBusy, 15);
     return false;
   }
-  if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+  if (checkController && (read32 (gHost.hc, 0x20) & kUfsFatalStatus)) {
     gHost.poisoned = true;
     gHost.ready = false;
     recordTransport (kIOReturnIOError, 15);
@@ -143,12 +165,16 @@ static IOReturn hostResponseHeader (uint8_t type, uint8_t lun, uint8_t tag)
   return kIOReturnSuccess;
 }
 
-static IOReturn hostNop (void)
+static IOReturn hostNop (uintptr_t log = 0)
 {
-  if (!hostClearUcd ()) return kIOReturnNotReady;
+  if (log) appendNopLog (log, "XNU NOP: preparing UCD\n");
+  if (!hostClearUcd (log == 0)) return kIOReturnNotReady;
+  if (log) appendNopLog (log, "XNU NOP: UCD cleared\n");
+  // The cleared transaction byte is NOP OUT (0x00); NOP IN is 0x20.
   gHost.virt[kUcdOffset + 3] = 1;
+  if (log) appendNopLog (log, "XNU NOP: UCD NOP OUT written\n");
   uint32_t ocs = 15;
-  IOReturn result = hostSubmit (0, 0, 200000, &ocs);
+  IOReturn result = hostSubmit (0, 0, 200000, &ocs, log);
   if (result != kIOReturnSuccess) return result;
   result = hostResponseHeader (0x20, 0, 1);
   if (result != kIOReturnSuccess) return result;
@@ -317,4 +343,3 @@ static IOReturn hostSyncCache (void)
   IOLockUnlock (gHost.lock);
   return status;
 }
-
